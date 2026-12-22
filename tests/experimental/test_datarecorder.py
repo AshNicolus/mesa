@@ -2001,26 +2001,25 @@ def test_continuous_state_recorded_at_its_own_time():
     before time moves on. Recording on the change of time read it one time
     unit late.
     """
-    from mesa.experimental.mesa_signals import HasEmitters  # noqa: PLC0415
     from mesa.experimental.states import ContinuousState  # noqa: PLC0415
 
-    class Battery(Agent, HasEmitters):
-        charge = ContinuousState(fallback_value=100.0, rate=-1.0)
-
+    class Battery(Agent):
         def __init__(self, model):
             super().__init__(model)
-            self.charge = 100.0
+            self.charge = ContinuousState(model, 100.0, rate=-1.0)
 
     model = Model()
     Battery(model)
     recorder = DataRecorder(model)
-    model.data_registry.track_agents(model.agents, "charge", "charge").record(recorder)
+    model.data_registry.track_agents(model.agents, "battery", ["charge.value"]).record(
+        recorder
+    )
     model.run_for(3)
     model.stop()
 
-    df = recorder.get_table_dataframe("charge")
+    df = recorder.get_table_dataframe("battery")
     assert df["time"].tolist() == [0.0, 1.0, 2.0, 3.0]
-    assert df["charge"].tolist() == [100.0, 99.0, 98.0, 97.0]
+    assert df["charge.value"].tolist() == [100.0, 99.0, 98.0, 97.0]
 
 
 @pytest.mark.parametrize("recorder_first", [True, False])
