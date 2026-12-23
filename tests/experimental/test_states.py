@@ -238,3 +238,66 @@ def test_validation(model):
         sheep.energy.when_below(math.nan, sheep.on_hungry)
     model.run_for(100)
     assert sheep.fired == [(80, 20)]
+
+
+class Position(ContinuousState):
+    """A value with a rate that changes steadily, such as the position of a tram."""
+
+    acceleration = 0.0
+
+    @ContinuousState.value.getter
+    def value(self):
+        """The value at the current model time."""
+        elapsed = self.model.time - self._since
+        return self._value + (self._rate + self.rate) / 2 * elapsed
+
+    @ContinuousState.rate.getter
+    def rate(self):
+        """The rate at the current model time."""
+        return self._rate + self.acceleration * (self.model.time - self._since)
+
+    def accelerate(self, acceleration):
+        """Change the acceleration, keeping the value and rate."""
+        value, rate = self.value, self.rate
+        self.acceleration = acceleration
+        self._change(value, rate)
+
+    def _time_until(self, limit, *, rising):
+        if self.acceleration == 0:
+            return super()._time_until(limit, rising=rising)
+        # Solve value + rate * t + acceleration * t**2 / 2 == limit
+        root = self._rate**2 + 2 * self.acceleration * (limit - self._value)
+        if root < 0:
+            return math.inf
+        root = math.sqrt(root) if rising else -math.sqrt(root)  # the rate at the limit
+        delay = (root - self._rate) / self.acceleration
+        return delay if delay >= 0 else math.inf
+
+
+@pytest.mark.parametrize("distance", [10, 75, 300, 1000])
+def test_threshold_on_a_position(model, distance):
+    """A tram that brakes at a threshold stops at the station, with the same rules."""
+    speeding_up, braking, cruise_speed = 2, 3, 15
+    peak = min(cruise_speed, math.sqrt(2 * distance / (1 / 2 + 1 / 3)))
+    position = Position(model, 0)
+    stops = []
+
+    class Driver(Agent):
+        def coast(self):
+            if position.acceleration > 0:
+                position.accelerate(0)
+
+        def brake(self):
+            position.accelerate(-braking)
+            model.schedule_event(self.arrive, after=peak / braking)
+
+        def arrive(self):
+            stops.append((position.value, position.rate))
+            position.accelerate(0)
+
+    driver = Driver(model)
+    position.when_above(distance - peak**2 / (2 * braking), driver.brake)
+    position.accelerate(speeding_up)
+    model.schedule_event(driver.coast, after=peak / speeding_up)
+    model.run_for(200)
+    assert stops == [(pytest.approx(distance), pytest.approx(0, abs=1e-9))]

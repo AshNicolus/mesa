@@ -81,6 +81,12 @@ class ContinuousState:
             raise ValueError(f"value and rate must be finite, got {value} and {rate}")
         self._value, self._rate, self._since = value, rate, self.model.time
 
+    def _time_until(self, limit: float, *, rising: bool) -> float:
+        """Time until the value rises or falls to limit, or infinity if it never does."""
+        if self._rate == 0 or (self._rate > 0) != rising:
+            return math.inf
+        return (limit - self.value) / self._rate
+
     def _change(self, value: float, rate: float) -> None:
         old = self.value
         self._set(value, rate)
@@ -177,16 +183,13 @@ class Threshold:
         """Reschedule after a change, given the value just before it."""
         self._unschedule()
         state = self.state
-        value, rate = state.value, state.rate
+        value = state.value
         self._armed |= self._is_short(old) or self._is_short(value)
         if not self._armed:
             return
-        if not self._is_short(value):
-            delay = 0.0
-        elif rate != 0 and (rate > 0) == self.rising:
-            delay = (self._limit - value) / rate
-        else:
-            return
+        delay = 0.0
+        if self._is_short(value):
+            delay = state._time_until(self._limit, rising=self.rising)
         if math.isfinite(state.model.time + delay):
             self._event = state.model.schedule_event(
                 _fire, after=delay, priority=self.priority, function_args=[self]
@@ -201,5 +204,5 @@ def _fire(threshold: Threshold) -> None:
     if threshold._is_short(state._value):
         # It got here by its rate. Put it exactly on the limit, as rounding of the
         # event time can leave it just short, where it would reach the limit again.
-        state._value, state._since = threshold.limit, state.model.time
+        state._set(threshold.limit, state.rate)
     threshold._callback.execute()
