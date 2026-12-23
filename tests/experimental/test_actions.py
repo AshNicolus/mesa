@@ -2427,17 +2427,16 @@ class TestInvariants:
                 # 1. the slot holds exactly the ACTIVE action
                 assert (agent.current_action is probe) == (state is ActionState.ACTIVE)
                 # 2. one live completion event, at the deadline, only while ACTIVE
-                completions = [e for e in live_events if e.fn() == probe._do_complete]
+                completions = [e for e in live_events if probe._done in e.function_args]
                 if state is ActionState.ACTIVE:
-                    assert completions == [probe._event]
-                    assert probe._event.time == probe._deadline
+                    event = probe._done._event
+                    assert completions == [event]
                     if not probe._is_due():
-                        assert probe._deadline - model.time == pytest.approx(
+                        assert event.time - model.time == pytest.approx(
                             probe.remaining_time
                         )
                 else:
                     assert completions == []
-                    assert probe._event is None
                 # 3. reported progress
                 if state is ActionState.ACTIVE:
                     assert probe._reported <= probe.progress
@@ -2537,7 +2536,9 @@ class TestInvariants:
                     call()
 
             keep_alive.append(run)
-            model.schedule_event(run, at=current._deadline, priority=Priority.HIGH)
+            model.schedule_event(
+                run, at=current._done._event.time, priority=Priority.HIGH
+            )
 
         ops = [
             (op_start, 4),

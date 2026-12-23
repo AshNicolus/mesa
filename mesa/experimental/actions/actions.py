@@ -67,10 +67,12 @@ from enum import IntEnum, auto
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
+from mesa.experimental.states import ContinuousState
 from mesa.time import Priority
 
 if TYPE_CHECKING:
     from mesa.agent import Agent
+    from mesa.experimental.states.state import Threshold
     from mesa.model import Model
     from mesa.time import Event
 
@@ -207,13 +209,12 @@ class Action:
 
         # Lifecycle state
         self._state: ActionState = ActionState.PENDING
-        self._progress: float = 0.0
         # Progress already passed to on_progress(); see _report_progress().
         self._reported: float = 0.0
-        self._start_time: float = -1.0
-        # When the current attempt reaches full duration; see _is_due().
-        self._deadline: float = math.inf
-        self._event: Event | None = None
+        # The time left, which falls by 1 per time unit while ACTIVE, and the
+        # threshold at 0 that completes the action. Set at the start.
+        self._left: ContinuousState | None = None
+        self._done: Threshold | None = None
         # Counts starts and resumes, so callers can tell whether a hook
         # started a new attempt while they were not looking.
         self._attempts: int = 0
@@ -246,12 +247,11 @@ class Action:
         deadline on. For interrupted or ended actions, returns the progress
         at the moment they stopped.
         """
-        if self._state is ActionState.ACTIVE:
-            if self._is_due():
-                return 1.0
-            elapsed_this_attempt = self.model.time - self._start_time
-            return min(1.0, self._progress + elapsed_this_attempt / self.duration)
-        return self._progress
+        if self._left is None:
+            return 0.0
+        if self._is_due():
+            return 1.0
+        return 1.0 - self._left.value / self.duration
 
     @property
     def remaining_time(self) -> float:
@@ -482,9 +482,6 @@ class Action:
             self.duration = duration
             self.agent._track(self)
 
-        now = self.model.time
-        self._start_time = now
-        self._deadline = now + self.duration * (1.0 - self._progress)
         self._state = ActionState.ACTIVE
         self._attempts += 1
         self.agent._current_action = self
@@ -492,10 +489,13 @@ class Action:
         # Schedule the completion before the hook runs: a hook that
         # interrupts, cancels or resumes this action then goes through the
         # normal methods, which cancel or replace this event.
-        if self._deadline > now:
-            self._event = self.model.schedule_event(
-                self._do_complete, at=self._deadline
+        if not resuming:
+            self._left = ContinuousState(self.model, self.duration)
+            # A completion comes before the thresholds that agents watch
+            self._done = self._left.when_below(
+                0, self._do_complete, priority=Priority.DEFAULT
             )
+        self._left.rate = -1
 
         if resuming:
             self.on_resume()
@@ -503,17 +503,20 @@ class Action:
             self.on_start()
 
         # An instant action completes here, unless the hook removed its agent.
-        if self._deadline <= now and self._state is ActionState.ACTIVE:
+        if self._is_due() and self._state is ActionState.ACTIVE:
             self._complete()
         return True
 
     def _is_due(self) -> bool:
-        """Whether the current attempt has reached its deadline.
+        """Whether the time left has run out.
 
-        Decided on time rather than on accumulated progress, which can sit
-        just below 1.0 at the deadline after a few interruptions.
+        Also decided on the time of the event, as the time left can sit just
+        above 0 then because of rounding.
         """
-        return self.model.time >= self._deadline
+        event = self._done._event
+        return self._left.value <= 0 or (
+            event is not None and event.time <= self.model.time
+        )
 
     def _cancel(self) -> None:
         """Move to CANCELED without the completion-wins check.
@@ -530,13 +533,8 @@ class Action:
             self.on_cancel()
 
     def _freeze_progress(self) -> None:
-        """Snapshot live progress into _progress for storage.
-
-        Restarts the attempt clock, so hooks that run before the state
-        leaves ACTIVE read the same progress instead of counting it twice.
-        """
-        self._progress = self.progress
-        self._start_time = self.model.time
+        """Stop the clock, which also cancels the completion event."""
+        self._left.rate = 0
 
     def _end_attempt(self, state: ActionState, outcome: Callable[[], None]) -> None:
         """End the ACTIVE attempt: report, release, on_stop(), outcome hook.
@@ -549,26 +547,20 @@ class Action:
 
     def _report_progress(self) -> None:
         """Fire on_progress() with the work done since the last report."""
-        delta = self._progress - self._reported
-        self._reported = self._progress
+        progress = self.progress
+        delta = progress - self._reported
+        self._reported = progress
         if delta > 0:
             self.agent._guarded("on_progress()", self.on_progress, delta)
 
     def _settle(self, state: ActionState, outcome: Callable[[], None]) -> None:
         """Leave ACTIVE for `state`, then fire on_stop() and the outcome."""
-        self._cancel_event()
         self._state = state
         if state in _FINAL_STATES:
             self.agent._untrack(self)
         self._release_agent()
         self.agent._guarded("on_stop()", self.on_stop)
         outcome()
-
-    def _cancel_event(self) -> None:
-        """Cancel the scheduled completion event if it exists."""
-        if self._event is not None:
-            self._event.cancel()
-            self._event = None
 
     def _release_agent(self) -> None:
         """Clear the agent's slot and schedule its idle wake.
@@ -638,7 +630,6 @@ class Action:
         """Complete the action. Called by the scheduled completion event."""
         if self._state is not ActionState.ACTIVE:
             return
-        self._event = None  # it is executing, so there is nothing to cancel
         self._complete()
 
     def _complete(self) -> None:
@@ -649,7 +640,8 @@ class Action:
         """
         # Progress reaches 1.0 even if a requirement broke: the full duration
         # elapsed, only the effect is withheld.
-        self._progress = 1.0
+        self._done.cancel()
+        self._left.rate = self._left.value = 0
         self._report_progress()
         if self._requirements_met(
             self.completion_requirements, "a completion requirement"
