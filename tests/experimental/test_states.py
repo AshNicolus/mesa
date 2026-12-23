@@ -10,7 +10,7 @@ import pytest
 
 from mesa import Agent, Model
 from mesa.experimental.states import ContinuousState
-from mesa.time import Schedule
+from mesa.time import Priority, Schedule
 
 
 class Sheep(Agent):
@@ -23,6 +23,10 @@ class Sheep(Agent):
         self.new_rate = None
         self.energy = ContinuousState(model, energy, rate=rate)
         self.hungry = self.energy.when_below(limit, self.on_hungry)
+
+    def eat(self):
+        """Gain some energy."""
+        self.energy.value += 10
 
     def on_hungry(self):
         """Record the time and energy, then change the rate if asked to."""
@@ -105,6 +109,26 @@ def test_past_the_limit_at_creation(model):
     sheep.energy.value = 30
     model.run_for(20)
     assert sheep.fired == [(15, 20)]
+
+
+@pytest.mark.parametrize("assign_rate_again", [False, True])
+def test_other_events_at_the_same_time_run_first(model, assign_rate_again):
+    """Eating at the moment of the crossing counts, whichever was scheduled first."""
+    sheep = Sheep(model, energy=22)  # reaches 20 at time 2
+    model.schedule_event(sheep.eat, at=2)
+    if assign_rate_again:  # schedules the crossing again, now after the meal
+        sheep.energy.rate = -1
+    model.run_for(5)
+    assert sheep.fired == []
+
+
+def test_priority(model):
+    """With a higher priority, the callback runs before the other events."""
+    sheep = Sheep(model, energy=22, limit=-math.inf)
+    model.schedule_event(sheep.eat, at=2)
+    sheep.energy.when_below(20, sheep.on_hungry, priority=Priority.HIGH)
+    model.run_for(5)
+    assert sheep.fired == [(2, 20)]
 
 
 def test_change_limit(model):

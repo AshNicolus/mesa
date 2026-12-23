@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from mesa.time import Event
+from mesa.time import Event, Priority
 
 if TYPE_CHECKING:
     from mesa import Model
@@ -49,19 +49,31 @@ class ContinuousState:
     def rate(self, rate: float) -> None:
         self._change(self.value, rate)
 
-    def when_below(self, limit: float, callback: Callable[[], None]) -> Threshold:
+    def when_below(
+        self,
+        limit: float,
+        callback: Callable[[], None],
+        *,
+        priority: Priority = Priority.LOW,
+    ) -> Threshold:
         """Call ``callback`` each time the value falls to ``limit`` or below it.
 
         See Threshold for when the callback runs.
         """
-        return Threshold(self, limit, callback, rising=False)
+        return Threshold(self, limit, callback, rising=False, priority=priority)
 
-    def when_above(self, limit: float, callback: Callable[[], None]) -> Threshold:
+    def when_above(
+        self,
+        limit: float,
+        callback: Callable[[], None],
+        *,
+        priority: Priority = Priority.LOW,
+    ) -> Threshold:
         """Call ``callback`` each time the value rises to ``limit`` or above it.
 
         See Threshold for when the callback runs.
         """
-        return Threshold(self, limit, callback, rising=True)
+        return Threshold(self, limit, callback, rising=True, priority=priority)
 
     def _set(self, value: float, rate: float) -> None:
         value, rate = float(value), float(rate)
@@ -90,7 +102,9 @@ class Threshold:
     limit when the threshold is created doesn't fire.
 
     The callback runs as an event at that model time, not inside the assignment. If
-    the value is moved back before that event runs, the callback isn't called.
+    the value is moved back before that event runs, the callback isn't called. By
+    default, other events at that time run first, so the value they leave is the one
+    that counts. Set ``priority`` to change that.
 
     As with ``Model.schedule_event``, the callback is held weakly, so it can't be a
     lambda, and a removed agent's method isn't called.
@@ -103,10 +117,12 @@ class Threshold:
         callback: Callable[[], None],
         *,
         rising: bool,
+        priority: Priority,
     ) -> None:
         """Watch ``state``; use ``when_below`` or ``when_above`` instead."""
         self.state = state
         self.rising = rising
+        self.priority = priority
         self._limit = self._check(limit)
         # Never queued itself: Event already handles weak callbacks, removed
         # agents and copying.
@@ -173,7 +189,7 @@ class Threshold:
             return
         if math.isfinite(state.model.time + delay):
             self._event = state.model.schedule_event(
-                _fire, after=delay, function_args=[self]
+                _fire, after=delay, priority=self.priority, function_args=[self]
             )
 
 
