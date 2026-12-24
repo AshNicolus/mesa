@@ -21,11 +21,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from mesa.utils import check_time
-
-# Tolerance for comparing times with grid times. To be replaced by the shared
-# handling of floating point time (#4145), as is the rounding of grid times.
-_TIME_TOLERANCE = 1e-9
+from mesa.utils import TIME_TOLERANCE, check_time
 
 
 @dataclass(frozen=True)
@@ -109,7 +105,7 @@ class RecordingPolicy:
             The due grid times, in order. With ``repeat_unchanged=False``, at most
             the first of them.
         """
-        tolerance = _TIME_TOLERANCE
+        tolerance = TIME_TOLERANCE
 
         # the first grid index at or after current_time, within the tolerance
         index = max(
@@ -152,7 +148,7 @@ class RecordingPolicy:
         """
         index = max(0, self._find_index(time))
         grid_time = self._find_time(index)
-        if abs(grid_time - time) <= _TIME_TOLERANCE:
+        if abs(grid_time - time) <= TIME_TOLERANCE:
             return grid_time
         return time
 

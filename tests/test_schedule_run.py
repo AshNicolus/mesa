@@ -3,14 +3,16 @@
 
 import gc
 import pickle
+import random
 import warnings
 import weakref
+from fractions import Fraction
 from functools import partial
 
 import pytest
 
 from mesa import Agent, Model
-from mesa.time import EventGenerator, Schedule
+from mesa.time import EventGenerator, Priority, Schedule
 
 
 class StepAgent(Agent):
@@ -411,6 +413,84 @@ class TestEdgeCases:
         assert isinstance(seen[0], float)
         assert isinstance(model.time, float)
         assert model.time == 5.0
+
+
+class TestRounding:
+    """Times that only differ by rounding count as the same time (#4145)."""
+
+    @pytest.mark.parametrize("parts", [20, 21, 24])
+    def test_priority_decides_at_the_same_time(self, parts):
+        """Events at the same time run by priority, however their times were added.
+
+        The exact time of every event is added up in fractions, so without rounding.
+        """
+        model = Model(rng=1)
+        rng = random.Random(1)
+        log, times = [], []
+
+        def work(exact_time, priority):
+            log.append((exact_time, priority))
+            times.append(model.time)
+            duration = Fraction(rng.randint(1, parts // 2), parts)
+            model.schedule_event(
+                work,
+                after=float(duration),
+                priority=priority,
+                function_args=[exact_time + duration, priority],
+            )
+
+        for priority in sorted(Priority):
+            work(Fraction(0), priority)
+        model.run_until(100)
+
+        assert log == sorted(log)
+        # Events at the same time also see the same time, and it never goes back
+        assert len(set(times)) == len({exact_time for exact_time, _ in log})
+        assert times == sorted(times)
+
+    def test_recurring_event_at_the_end(self):
+        """An event due at the end of the run or of its schedule still runs."""
+        model = Model(rng=1)
+        log = []
+
+        def record(name):
+            log.append(name)
+
+        model.schedule_recurring(record, Schedule(0.1), function_args=["run"])
+        model.schedule_recurring(record, Schedule(0.1, end=0.3), function_args=["end"])
+        model.run_until(0.3)
+        assert log.count("run") == 3
+        assert log.count("end") == 3
+        assert model.time == 0.3
+
+    def test_schedule_at_the_current_time(self):
+        """After three runs of 0.1 it's 0.3, so 0.3 isn't in the past."""
+        model = SimpleModel()
+        log = []
+
+        def fire():
+            log.append(model.time)
+
+        for _ in range(3):
+            model.run_for(0.1)
+        model.schedule_event(fire, at=0.3)
+        model.schedule_recurring(fire, Schedule(start=0.3, count=1))
+        model.run_for(0.1)
+        assert len(log) == 2
+
+    def test_step_runs_before_a_tick_at_the_same_time(self):
+        """The step has a high priority, so it goes before the 24th hour of a day."""
+        model = SimpleModel()
+        hours = []
+
+        def tick():
+            hours.append(model.time)
+
+        steps = []
+        model.agents[0].step = lambda: steps.append(len(hours))
+        model.schedule_recurring(tick, Schedule(interval=1 / 24))
+        model.run_until(30)
+        assert steps == [24 * day - 1 for day in range(1, 31)]
 
 
 class TestRemovedAgent:

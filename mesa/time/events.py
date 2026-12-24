@@ -33,7 +33,12 @@ from typing import TYPE_CHECKING, Any
 from weakref import ReferenceType, ref
 
 from mesa.mesa_logging import create_module_logger
-from mesa.utils import check_time, create_callable_reference, get_owner
+from mesa.utils import (
+    TIME_TOLERANCE,
+    check_time,
+    create_callable_reference,
+    get_owner,
+)
 
 if TYPE_CHECKING:
     from mesa import Model
@@ -242,7 +247,7 @@ class Event:
 
     def __lt__(self, other: Event) -> bool:
         """Define a total ordering for events to be used by the heapq."""
-        if self.time != other.time:
+        if abs(self.time - other.time) > TIME_TOLERANCE:
             return self.time < other.time
         if self.priority != other.priority:
             return self.priority < other.priority
@@ -542,7 +547,8 @@ class EventGenerator:
             Exception: Whatever computing the interval raised; the generator
                 is then FAILED.
         """
-        if self.schedule.end is not None and self.model.time >= self.schedule.end:
+        end = math.inf if self.schedule.end is None else self.schedule.end
+        if self.model.time >= end - TIME_TOLERANCE:
             self._end(EventGeneratorState.FINISHED)
             return False
         try:
@@ -558,7 +564,7 @@ class EventGenerator:
         if self.schedule.start is not None:
             # Only matters for a resume before the first execution.
             next_time = max(next_time, self.schedule.start)
-        if self.schedule.end is not None and next_time > self.schedule.end:
+        if next_time > end + TIME_TOLERANCE:
             self._end(EventGeneratorState.FINISHED)
             return False
         self._schedule_next(next_time)
@@ -603,7 +609,10 @@ class EventGenerator:
                 f"create a new one with model.schedule_recurring()."
             )
 
-        if self.schedule.start is not None and self.schedule.start < self.model.time:
+        if (
+            self.schedule.start is not None
+            and self.schedule.start < self.model.time - TIME_TOLERANCE
+        ):
             raise ValueError(
                 f"Cannot start recurring schedule in the past. "
                 f"Start time is {self.schedule.start}, current time is {self.model.time}"

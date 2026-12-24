@@ -558,6 +558,15 @@ class TestCompletionWins:
         assert seen == [1.0]
         assert action.completed
 
+    def test_deadline_that_only_differs_by_rounding(self):
+        """0.1 + 0.2 is just above 0.3, but an action from 0.1 is due at 0.3."""
+        model, agent = make_model_and_agent()
+        action = Action(agent, duration=0.2)
+        model.schedule_event(agent.start_action, at=0.1, function_args=[action])
+        model.schedule_event(action.interrupt, at=0.3)
+        model.run_until(1)
+        assert action.state is ActionState.COMPLETED
+
 
 # --- Live progress ---
 

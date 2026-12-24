@@ -33,7 +33,13 @@ from mesa.time import (
     Priority,
     Schedule,
 )
-from mesa.utils import RNGLike, SeedLike, check_time, create_callable_reference
+from mesa.utils import (
+    TIME_TOLERANCE,
+    RNGLike,
+    SeedLike,
+    check_time,
+    create_callable_reference,
+)
 
 _mesa_logger = create_module_logger()
 
@@ -253,7 +259,7 @@ class Model[A: Agent, S: Scenario](HasEmitters):
                 "Cannot advance a stopped model. model.stop() ends the run for "
                 "good; create a new model to run again."
             )
-        if until < self.time:
+        if until < self.time - TIME_TOLERANCE:
             warnings.warn(
                 f"end time {until} is earlier than current time {self.time}",
                 RuntimeWarning,
@@ -280,12 +286,15 @@ class Model[A: Agent, S: Scenario](HasEmitters):
                     event = event_list.peek_ahead()[0]
                 except IndexError:
                     event = None
-                due = event is not None and event.time <= until
+                due = event is not None and event.time <= until + TIME_TOLERANCE
                 target = event.time if due else until
+                # Events within the tolerance happen at the same time, so the clock
+                # stands still between them
+                moves = target > self._time + TIME_TOLERANCE
 
                 # self._time is where the Observable model.time keeps its value;
                 # reading it directly keeps this loop cheap
-                if target != self._time and self._has_subscribers("model", signal):
+                if moves and self._has_subscribers("model", signal):
                     # Tell observers that time is about to move to target. All events
                     # at the current time have run and model.time still has its
                     # current value, so observers read the state at that time. The
@@ -302,7 +311,8 @@ class Model[A: Agent, S: Scenario](HasEmitters):
                     break
 
                 event_list.pop_event()
-                self._set_time(event.time)
+                if moves:
+                    self._set_time(event.time)
                 self._events_run += 1
                 event.execute()
                 # a stop ends the run after the event that asked for it, so
@@ -564,7 +574,7 @@ class Model[A: Agent, S: Scenario](HasEmitters):
         time = at if at is not None else self.time + after
 
         # Enforce monotonic time progression
-        if time < self.time:
+        if time < self.time - TIME_TOLERANCE:
             raise ValueError(
                 f"Cannot schedule event in the past. "
                 f"Scheduled time is {time}, but current time is {self.time}"
