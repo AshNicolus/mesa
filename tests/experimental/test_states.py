@@ -9,6 +9,7 @@ import weakref
 import pytest
 
 from mesa import Agent, Model
+from mesa.experimental.mesa_signals import HasEmitters, computed_property
 from mesa.experimental.states import ContinuousState
 from mesa.time import Schedule
 
@@ -49,6 +50,33 @@ def test_value_and_rate(model):
     energy.value += 12
     model.run_for(1)
     assert (energy.value, energy.rate) == (19, -1)
+
+
+def test_computed_property(model):
+    """A computed property follows the time, the value and the rate."""
+
+    class Reader(HasEmitters):
+        def __init__(self, energy):
+            super().__init__()
+            self.energy = energy
+
+        @computed_property
+        def hungry(self):
+            return self.energy.value < 10
+
+        @computed_property
+        def running(self):
+            return self.energy.rate < -2
+
+    reader = Reader(ContinuousState(model, 20, rate=-1))
+    assert not reader.hungry
+    assert not reader.running
+    model.run_for(12)
+    assert reader.hungry
+    reader.energy.value += 10
+    assert not reader.hungry
+    reader.energy.rate = -5
+    assert reader.running
 
 
 def test_fires_once_per_crossing(model):

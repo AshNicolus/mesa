@@ -6,18 +6,23 @@ import math
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from mesa.experimental.mesa_signals import HasEmitters, Observable
 from mesa.time import Event
 
 if TYPE_CHECKING:
     from mesa import Model
 
 
-class ContinuousState:
+class ContinuousState(HasEmitters):
     """A value that changes at a constant rate between explicit changes.
 
     Assign ``value`` or ``rate`` to change either one at the current model time;
     the other keeps its current value.
     """
+
+    # Observable, so a computed property that reads the state sees every change
+    _value = Observable()
+    _rate = Observable()
 
     def __init__(self, model: Model, value: float, rate: float = 0.0) -> None:
         """Start at the current model time.
@@ -27,6 +32,7 @@ class ContinuousState:
             value: The value at the current model time
             rate: The change in value per unit of time
         """
+        super().__init__()
         self.model = model
         self._thresholds: list[Threshold] = []
         self._set(value, rate)
