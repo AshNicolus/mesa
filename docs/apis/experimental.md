@@ -49,6 +49,17 @@ weekly = RecordingPolicy(interval=7)
 recorder = DataRecorder(model, {"economy": weekly, "wealth": weekly})
 ```
 
+Recording times can also be irregular, such as the first day of each month. With `interval=None` a dataset is only recorded when you call the recorder's `collect()`, for example from a recurring event with a low priority, so everything else at that time has happened:
+
+```python
+monthly = DataRecorder(model, {"economy": RecordingPolicy(interval=None)})
+model.schedule_recurring(
+    monthly.collect, Schedule(interval=days_until_next_month), priority=Priority.LOW
+)
+```
+
+`collect()` records every dataset of the recorder, so give datasets with other recording times their own recorder.
+
 A `DataRecorder` or `JSONDataRecorder` can keep only the last snapshots of each dataset with `window_size`. That number applies to every dataset of the recorder, so datasets that should keep different numbers of snapshots need a recorder each.
 
 The final state is recorded when the run is stopped with `model.stop()`, if that time is a recording time. The first row, at time 0, is written when time first advances, not when the recorder is created.

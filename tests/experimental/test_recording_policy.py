@@ -12,6 +12,7 @@ from mesa.experimental.data_collection import (
 )
 from mesa.experimental.mesa_signals import ModelSignals
 from mesa.model import Model
+from mesa.time import Priority, Schedule
 
 # ============================================================
 # RecordingPolicy
@@ -353,6 +354,23 @@ def test_collect_at_a_drifted_time_replaces_the_recording_time():
     df = model.recorder.get_table_dataframe("state")
     assert df["time"].tolist() == [0.0, 0.1, 0.2, 0.3, 0.4]
     assert df["value"].tolist() == [0, 1, 2, 3, 4]
+
+
+def test_without_an_interval_only_collect_records():
+    """interval=None leaves it to collect(), here on the first day of each month."""
+    model = Stepper()
+    recorder = DataRecorder(model, {"state": RecordingPolicy(interval=None)})
+    days_in_month = iter([31, 29, 31])
+    model.schedule_recurring(
+        recorder.collect,
+        Schedule(interval=lambda model: next(days_in_month), count=3),
+        priority=Priority.LOW,
+    )
+
+    model.run_until(100)
+    model.stop()
+
+    assert _rows(recorder) == [(31.0, 31), (60.0, 60), (91.0, 91)]
 
 
 def test_add_dataset_checks_the_policy_at_once():

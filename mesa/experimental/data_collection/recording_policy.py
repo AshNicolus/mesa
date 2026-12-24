@@ -33,7 +33,9 @@ class RecordingPolicy:
     """When to record a dataset.
 
     Attributes:
-        interval: time between two recordings.
+        interval: time between two recordings, or None to record nothing
+            automatically. The dataset is then only recorded when you call the
+            recorder's ``collect()``, and the other arguments have no effect.
         start_time: the first time to record.
         end_time: the last time that can be recorded, or None to record until
             the run ends.
@@ -62,19 +64,20 @@ class RecordingPolicy:
             weekly = RecordingPolicy(interval=7)
     """
 
-    interval: int | float = 1
+    interval: int | float | None = 1
     start_time: int | float = 0
     end_time: int | float | None = None
     repeat_unchanged: bool = True
 
     def __post_init__(self):
         """Check the policy."""
-        check_time(self.interval, "interval")
         check_time(self.start_time, "start_time")
         if self.end_time is not None:
             check_time(self.end_time, "end_time", allow_inf=True)
-        if not self.interval > 0:
-            raise ValueError(f"interval must be > 0, got {self.interval}")
+        if self.interval is not None:
+            check_time(self.interval, "interval")
+            if not self.interval > 0:
+                raise ValueError(f"interval must be > 0, got {self.interval}")
         if not self.start_time >= 0:
             raise ValueError(f"start_time must be >= 0, got {self.start_time}")
         if self.end_time is not None and not self.end_time > self.start_time:
@@ -109,6 +112,8 @@ class RecordingPolicy:
             The due grid times, in order. With ``repeat_unchanged=False``, at most
             the first of them.
         """
+        if self.interval is None:
+            return []
         tolerance = _TIME_TOLERANCE
 
         # the first grid index at or after current_time, within the tolerance
@@ -150,6 +155,8 @@ class RecordingPolicy:
         ``collect()`` at, say, 0.30000000000000004 has the same time as the grid
         time 0.3, and replaces it or is replaced by it.
         """
+        if self.interval is None:
+            return time
         index = max(0, self._find_index(time))
         grid_time = self._find_time(index)
         if abs(grid_time - time) <= _TIME_TOLERANCE:
