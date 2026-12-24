@@ -463,6 +463,38 @@ class TestRounding:
         assert log.count("end") == 3
         assert model.time == 0.3
 
+    def test_fixed_interval_does_not_drift(self):
+        """The times are counted from the start, and from the last resume."""
+        model = Model(rng=1)
+        times = []
+
+        def tick():
+            times.append(model.time)
+
+        generator = model.schedule_recurring(tick, Schedule(interval=0.1))
+        model.run_until(100)
+        assert len(times) == 1000
+        assert times[-1] == 100
+        assert times == pytest.approx([k / 10 for k in range(1, 1001)], abs=1e-12)
+
+        generator.pause()
+        model.run_until(100.05)
+        generator.resume()
+        model.run_until(110)
+        assert times[1000:1003] == pytest.approx([100.15, 100.25, 100.35], abs=1e-12)
+
+    def test_interval_smaller_than_the_tolerance(self):
+        """The clock still moves on, so the run ends."""
+        model = Model(rng=1)
+        log = []
+
+        def tick():
+            log.append(model.time)
+
+        model.schedule_recurring(tick, Schedule(interval=1e-10, end=1e-7))
+        model.run_until(1)
+        assert 980 < len(log) <= 1000
+
     def test_schedule_at_the_current_time(self):
         """After three runs of 0.1 it's 0.3, so 0.3 isn't in the past."""
         model = SimpleModel()

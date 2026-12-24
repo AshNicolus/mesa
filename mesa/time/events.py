@@ -408,6 +408,10 @@ class EventGenerator:
         self._state: EventGeneratorState = EventGeneratorState.PENDING
         self._current_event: Event | None = None
         self._execution_count: int = 0
+        # Executions of a fixed interval are at _counted_from + _intervals * interval,
+        # so rounding errors don't add up
+        self._counted_from: float = 0.0
+        self._intervals: int = 0
 
     @property
     def state(self) -> EventGeneratorState:
@@ -537,7 +541,10 @@ class EventGenerator:
                 self._schedule_following()
 
     def _schedule_following(self) -> bool:
-        """Schedule the next execution at now + interval, not before schedule.start.
+        """Schedule the next execution one interval later, not before schedule.start.
+
+        A fixed interval is counted from the start or the last resume, and an
+        interval from a function is added to the current time.
 
         Returns:
             True if scheduled. False if the interval callable paused, canceled
@@ -552,7 +559,7 @@ class EventGenerator:
             self._end(EventGeneratorState.FINISHED)
             return False
         try:
-            next_time = self.model.time + self._get_interval()
+            interval = self._get_interval()
         except Exception:
             self._end(EventGeneratorState.FAILED)
             raise
@@ -561,14 +568,25 @@ class EventGenerator:
             or self._current_event is not None
         ):
             return False
-        if self.schedule.start is not None:
+        if callable(self.schedule.interval):
+            next_time = self.model.time + interval
+        else:
+            self._intervals += 1
+            next_time = self._counted_from + self._intervals * interval
+        if self.schedule.start is not None and next_time < self.schedule.start:
             # Only matters for a resume before the first execution.
-            next_time = max(next_time, self.schedule.start)
+            next_time = self.schedule.start
+            self._count_from(next_time)
         if next_time > end + TIME_TOLERANCE:
             self._end(EventGeneratorState.FINISHED)
             return False
         self._schedule_next(next_time)
         return True
+
+    def _count_from(self, time: float) -> None:
+        """Count the intervals from the given time."""
+        self._counted_from = time
+        self._intervals = 0
 
     def _schedule_next(self, time: float) -> None:
         """Schedule the next event at the given time."""
@@ -624,9 +642,11 @@ class EventGenerator:
         self.model._event_generators.add(self)
         if self.schedule.start is None:
             # Default: start at next interval from now
+            self._count_from(self.model.time)
             self._schedule_following()
         else:
             # Schedule already rejects a start after its end.
+            self._count_from(self.schedule.start)
             self._schedule_next(self.schedule.start)
         return self
 
@@ -679,6 +699,7 @@ class EventGenerator:
             self._end(EventGeneratorState.FINISHED)
             return False
         self._state = EventGeneratorState.ACTIVE
+        self._count_from(self.model.time)
         return self._schedule_following()
 
     def cancel(self) -> bool:
