@@ -1403,3 +1403,31 @@ def test_continuous_space_agent_swapped_model_and_space():
 
     assert len(model.agents) == 0
     assert len(space.agents) == 0
+
+
+@pytest.mark.parametrize(
+    ("torus", "start", "target", "distance", "expected"),
+    [
+        (False, (10, 50), (90, 50), 5, (15, 50)),
+        (True, (10, 50), (90, 50), 5, (5, 50)),  # the other way is shorter
+        (True, (3, 50), (90, 50), 5, (98, 50)),  # across the edge
+        (False, (10, 50), (13, 54), 100, (13, 54)),  # not past the target
+        (True, (2, 50), (99, 50), 100, (99, 50)),
+        (False, (10, 50), (10, 50), 5, (10, 50)),  # already there
+        (False, (10, 50), (90, 50), 0, (10, 50)),
+    ],
+)
+def test_towards(torus, start, target, distance, expected):
+    """A step to a target takes the shortest way and stops at the target."""
+    random = Model(rng=42).random
+    space = ContinuousSpace([[0, 100], [0, 100]], torus=torus, random=random)
+    np.testing.assert_allclose(space.towards(start, target, distance), expected)
+
+
+@pytest.mark.parametrize(("torus", "expected"), [(False, (0, 100)), (True, (97, 20))])
+def test_clip(torus, expected):
+    """A point outside the space moves to the closest one inside, or wraps."""
+    random = Model(rng=42).random
+    space = ContinuousSpace([[0, 100], [0, 100]], torus=torus, random=random)
+    np.testing.assert_allclose(space.clip((-3, 120)), expected)
+    np.testing.assert_allclose(space.clip((5, 6)), (5, 6))

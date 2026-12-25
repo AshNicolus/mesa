@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import warnings
 from collections.abc import Iterable, Sequence
 from itertools import compress
@@ -466,6 +467,37 @@ class ContinuousSpace[A: ContinuousSpaceAgent]:
 
         agents = [agents[i] for i in indices]
         return agents, dists[indices]
+
+    def towards(
+        self, point: ArrayLike, target: ArrayLike, distance: float
+    ) -> np.ndarray:
+        """Return the point you reach by going from a point to a target.
+
+        It never goes past the target, and on a torus it takes the shortest way. To
+        move an agent, assign the result::
+
+            self.position = self.space.towards(self.position, target, self.speed)
+
+        Args:
+            point: where to start
+            target: where to go
+            distance: how far to go at most
+        """
+        point, target = self._check_point(point), self._check_point(target)
+        difference = target - point
+        if self.torus:
+            difference -= self.size * np.round(difference / self.size)
+        length = math.sqrt(difference @ difference)
+        if length <= distance:
+            return target
+        return self._check_point(point + difference * (distance / length))
+
+    def clip(self, point: ArrayLike) -> np.ndarray:
+        """Return the closest point inside the space. On a torus, the point is wrapped."""
+        point = np.asarray(point, dtype=float)
+        if self.torus:
+            return self._check_point(point)
+        return np.clip(point, self.dimensions[:, 0], self.dimensions[:, 1])
 
     def in_bounds(self, point: ArrayLike) -> bool:
         """Check if a point, or every point in an array of points, is inside the bounds.
