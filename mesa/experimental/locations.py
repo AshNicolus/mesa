@@ -40,6 +40,7 @@ import numpy as np
 
 from mesa.discrete_space import Grid, HexGrid, Network, VoronoiGrid
 from mesa.discrete_space.cell_agent import HasCell
+from mesa.experimental.continuous_space.continuous_space import _as_point
 
 if TYPE_CHECKING:
     from mesa.agent import Agent
@@ -597,7 +598,7 @@ class ContinuousLocation(_Location):
             handle = agent.__dict__.get(key)
             if handle is None:
                 return None
-            return handle.space._agent_positions[handle._mesa_index].copy()
+            return _as_point(handle.space._agent_positions[handle._mesa_index])
 
         return property(
             get,

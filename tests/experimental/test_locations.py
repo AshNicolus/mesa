@@ -284,8 +284,8 @@ def test_continuous_location_joins_moves_and_leaves(model):
     citizen.view += np.array([0.5, 0.25])
     np.testing.assert_array_equal(saved, [0.0, 0.0])
     np.testing.assert_array_equal(citizen.view, [0.5, 0.25])
-    citizen.view[0] = -0.9  # changes a copy; the agent doesn't move
-    np.testing.assert_array_equal(citizen.view, [0.5, 0.25])
+    with pytest.raises(ValueError, match="read-only"):
+        citizen.view[0] = -0.9  # would change a copy; the agent wouldn't move
 
     citizen.view = None
     assert citizen.view is None

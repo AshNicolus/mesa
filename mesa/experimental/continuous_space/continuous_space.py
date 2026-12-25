@@ -18,6 +18,38 @@ if TYPE_CHECKING:
     from .continuous_space_agents import ContinuousSpaceAgent
 
 
+class _Point(np.ndarray):
+    """The point of an agent. It can be replaced, but not changed in place.
+
+    ``agent.position[0] += 1`` would only change a copy, so the agent wouldn't move.
+    It raises an error instead. Everything calculated from it is an ordinary array.
+    """
+
+    def __array_wrap__(self, array, context=None, return_scalar=False):
+        return array[()] if return_scalar else array.view(np.ndarray)
+
+    # agent.position += step assigns the result, so it needs a new array
+
+    def __iadd__(self, other):
+        return np.add(self, other)
+
+    def __isub__(self, other):
+        return np.subtract(self, other)
+
+    def __imul__(self, other):
+        return np.multiply(self, other)
+
+    def __itruediv__(self, other):
+        return np.true_divide(self, other)
+
+
+def _as_point(row: np.ndarray) -> _Point:
+    """Return a copy of the row that can't be changed in place."""
+    point = row.copy().view(_Point)
+    point.flags.writeable = False
+    return point
+
+
 class ContinuousSpace[A: ContinuousSpaceAgent]:
     """Continuous space where each agent can have an arbitrary position."""
 

@@ -7,7 +7,10 @@ from typing import TYPE_CHECKING, Protocol
 import numpy as np
 
 from mesa.agent import Agent
-from mesa.experimental.continuous_space import ContinuousSpace
+from mesa.experimental.continuous_space.continuous_space import (
+    ContinuousSpace,
+    _as_point,
+)
 
 if TYPE_CHECKING:
     from mesa.model import Model
@@ -32,8 +35,8 @@ class ContinuousSpaceAgent(Agent):
 
     @property
     def position(self) -> np.ndarray:
-        """Position of the agent, as a copy. Assign a new position to move the agent."""
-        return self.space.agent_positions[self._mesa_index].copy()
+        """Position of the agent, as a read-only copy. Assign a new one to move the agent."""
+        return _as_point(self.space.agent_positions[self._mesa_index])
 
     @position.setter
     def position(self, value: np.ndarray) -> None:

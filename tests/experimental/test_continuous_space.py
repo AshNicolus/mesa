@@ -497,6 +497,29 @@ def test_agent_position_rejects_nan_and_inf(torus, point):
     np.testing.assert_array_equal(agent.position, [3.0, 3.0])
 
 
+def test_agent_position_can_not_be_changed_in_place():
+    """Changing one coordinate raises, because it would only change a copy."""
+    model = Model(rng=42)
+    space = ContinuousSpace([[0, 10], [0, 10]], random=model.random)
+    agent = ContinuousSpaceAgent(model, space, position=[1, 2])
+
+    with pytest.raises(ValueError, match="read-only"):
+        agent.position[0] += 1
+
+    agent.position += [1, 0]
+    agent.position -= np.array([0, 1])
+    agent.position *= 3
+    agent.position /= 2
+    np.testing.assert_array_equal(agent.position, [3, 1.5])
+
+    # What is calculated from it is an ordinary array
+    new = agent.position + 1
+    new[0] = 0
+    assert type(new) is np.ndarray
+    agent.position = new
+    np.testing.assert_array_equal(agent.position, [0, 2.5])
+
+
 def test_agent_position_is_a_copy():
     """A rejected move leaves the agent in place, and a saved position doesn't change."""
     model = Model(rng=42)
