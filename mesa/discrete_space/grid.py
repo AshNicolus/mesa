@@ -119,6 +119,10 @@ class Grid(DiscreteSpace[T]):
         # A copy, so changing the caller's list later doesn't resize the grid
         self.dimensions = dimensions[:]
         self._try_random = True
+        # The empty cells, and the place of each in that list. Kept from the first
+        # time a random empty cell is asked for, see _keep_empty_cells.
+        self._empty_cells: list[T] | None = None
+        self._empty_places: dict[T, int] = {}
         self._ndims = len(dimensions)
         self._validate_parameters()
         self._set_mapping(cell_size, origin)
@@ -439,43 +443,53 @@ class Grid(DiscreteSpace[T]):
             "remove cells."
         )
 
-    def select_random_empty_cell(self) -> T:  # noqa
-        # Use a heuristic: try random sampling first for performance (O(1))
-        # Fast path: probe up to ``_MAX_RANDOM_PROBES`` random cells. Each probe is O(1).
-        # If a fraction p of the cells is empty, all probes miss with probability
-        # (1 - p) ** 50: about 0.5% at p = 10% and about 1e-5 at p = 20%. Grids that
-        # are not nearly full therefore practically never pay for the O(n) fallback
-        # below, which matters for models such as Schelling (~20% empty). On nearly
-        # full grids the budget bounds the wasted work: one fallback scan costs about
-        # as much as 10 to 30 probes on grids up to ~1e5 cells, so a handful of
-        # probes is cheap compared to scanning but unbounded probing is not.
-        # Smaller budgets speed up near-full grids but make the scan fire far too
-        # often at p >= 10%, so do not lower this without re-running
-        # benchmarks/grid_empty_cell_cutoff_benchmark.py and the model benchmarks.
-        # This method is based on Agents.jl's random_empty() implementation. See
-        # https://github.com/JuliaDynamics/Agents.jl/pull/541. For the discussion, see
-        # https://github.com/mesa/mesa/issues/1052, https://github.com/mesa/mesa/pull/1565,
-        # https://github.com/mesa/mesa/issues/3626 and https://github.com/mesa/mesa/issues/3999.
-        random = self.random
-        cells = self._celllist
+    def select_random_empty_cell(self) -> T:
+        """Select a random empty cell.
 
-        if self._try_random:
-            # Limit attempts to avoid infinite loops on full grids
-            for _ in range(self._MAX_RANDOM_PROBES):
-                cell = random.choice(cells)
-                if cell.is_empty:
-                    return cell
-
-        empty_layer = self.property_layers["empty"]
-        empty_indices = np.flatnonzero(empty_layer)
-        try:
-            random_index = self.random.choice(empty_indices)
-        except IndexError as e:
+        Raises:
+            SpaceException: if the grid has no empty cell.
+        """
+        if self._empty_cells is None:
+            self._keep_empty_cells()
+        if not self._empty_cells:
             raise SpaceException(
                 f"{type(self).__name__} is completely full. No empty cells "
                 "available. Cannot select a random empty cell."
-            ) from e
-        return self._cells[np.unravel_index(random_index, empty_layer.shape)]
+            )
+        return self.random.choice(self._empty_cells)
+
+    def _keep_empty_cells(self) -> None:
+        """Keep a list of the empty cells from now on, so picking one is O(1).
+
+        Cells report it themselves when they become empty or occupied. A grid that
+        is never asked for a random empty cell doesn't pay for this.
+        """
+        if self._empty_cells is None:
+            layer = self.property_layers["empty"]
+            self._empty_cells = [self._celllist[i] for i in np.flatnonzero(layer)]
+            self._empty_places = {cell: i for i, cell in enumerate(self._empty_cells)}
+        cells, places = self._empty_cells, self._empty_places
+        layer = self.property_layers["empty"]
+
+        def getter(cell):
+            return layer[cell.coordinate]
+
+        def setter(cell, value):
+            layer[cell.coordinate] = value
+            if value == (cell in places):
+                return
+            if value:
+                places[cell] = len(cells)
+                cells.append(cell)
+            else:
+                # The last cell of the list takes the place of this one
+                place = places.pop(cell)
+                last = cells.pop()
+                if last is not cell:
+                    cells[place] = last
+                    places[last] = place
+
+        self.cell_klass.empty = property(getter, setter, doc="property_layer 'empty'")
 
     @property
     def empties(self) -> CellCollection[T]:
@@ -616,6 +630,9 @@ class Grid(DiscreteSpace[T]):
                 )
             setattr(self.cell_klass, name, accessor)
             self.cell_klass.property_layers.add(name)
+
+        if self._empty_cells is not None:
+            self._keep_empty_cells()
 
 
 class OrthogonalMooreGrid(Grid[T]):
