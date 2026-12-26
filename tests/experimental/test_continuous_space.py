@@ -1,5 +1,6 @@
 """Tests for continuous space."""
 
+import copy
 import pickle
 from unittest.mock import patch
 
@@ -518,6 +519,23 @@ def test_agent_position_can_not_be_changed_in_place():
     assert type(new) is np.ndarray
     agent.position = new
     np.testing.assert_array_equal(agent.position, [0, 2.5])
+
+
+@pytest.mark.parametrize("how", ["deepcopy", "pickle"])
+def test_position_in_a_copy_can_not_be_changed_in_place(how):
+    """NumPy forgets in a copy that an array is read-only, but a position doesn't."""
+    model = Model(rng=42)
+    model.space = ContinuousSpace([[0, 10], [0, 10]], random=model.random)
+    ContinuousSpaceAgent(model, model.space, position=[1, 2])
+    if how == "deepcopy":
+        copied = copy.deepcopy(model)
+    else:
+        copied = pickle.loads(pickle.dumps(model))  # noqa: S301
+    (agent,) = copied.agents
+    with pytest.raises(ValueError, match="read-only"):
+        agent.position[0] += 1
+    agent.position += [1, 1]
+    np.testing.assert_array_equal(agent.position, [2, 3])
 
 
 def test_agent_position_is_a_copy():
