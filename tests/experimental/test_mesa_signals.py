@@ -2807,6 +2807,123 @@ def test_handler_removes_agent_and_pickles_the_model():
     assert restored.agents.get("profit") == [-1]
 
 
+class _Firm(HasEmitters):
+    """Pays its budget to its staff."""
+
+    budget = Observable()
+    staff = Observable()
+
+    @computed_property
+    def pay(self):
+        self.calculated.append("pay")
+        return self.budget / self.staff
+
+    @computed_property
+    def is_rich(self):
+        return self.budget > 50
+
+    @computed_property
+    def plan(self):
+        self.calculated.append("plan")
+        return self.staff, self.is_rich
+
+    def __init__(self):
+        super().__init__()
+        self.calculated = []
+        self.budget = 100
+        self.staff = 1
+
+
+class _Worker(HasEmitters):
+    """Only needs to know what the firm pays while it has a job there."""
+
+    employed = Observable()
+
+    @computed_property
+    def wage(self):
+        if self.firm.budget > 0 and self.employed:
+            return self.firm.pay
+        return 0
+
+    def __init__(self, firm):
+        super().__init__()
+        self.firm = firm
+        self.employed = True
+
+
+@pytest.mark.parametrize("copier", [lambda obj: obj, copy.deepcopy, _pickle_round_trip])
+def test_computed_property_does_not_compute_what_it_no_longer_needs(copier):
+    """What it has read is checked in the order of reading, up to the first change."""
+    worker = _Worker(_Firm())
+    assert worker.wage == 100
+    worker = copier(worker)
+    firm = worker.firm
+
+    # The last worker leaves, so the firm can't calculate what it pays per worker
+    firm.calculated.clear()
+    worker.employed = False
+    firm.staff = 0
+    assert worker.wage == 0
+    assert firm.calculated == []
+
+    # With a worker again it is needed, so the error is raised every time
+    worker.employed = True
+    for _ in range(2):
+        with pytest.raises(ZeroDivisionError):
+            _ = worker.wage
+    firm.staff = 2
+    assert worker.wage == 50
+
+
+def test_computed_property_chain_computes_a_failing_value_once():
+    """Computing it again at each step would double the work with every step."""
+    calculated = []
+
+    class Firm(HasEmitters):
+        staff = Observable()
+
+        @computed_property
+        def price(self):
+            calculated.append(self)
+            return (self.supplier.price if self.supplier else 0) + 1 / self.staff
+
+        def __init__(self, supplier=None):
+            super().__init__()
+            self.supplier = supplier
+            self.staff = 1
+
+    firms = [Firm()]
+    for _ in range(4):
+        firms.append(Firm(supplier=firms[-1]))
+    assert firms[-1].price == 5
+
+    calculated.clear()
+    firms[0].staff = 0
+    with pytest.raises(ZeroDivisionError):
+        _ = firms[-1].price
+    assert calculated == firms[:1]
+
+    calculated.clear()
+    firms[0].staff = 2
+    assert firms[-1].price == 4.5
+    assert calculated == firms
+
+
+def test_computed_property_only_depends_on_what_it_reads():
+    """Not on what those values depend on, also if both have changed."""
+    firm = _Firm()
+    assert firm.plan == (1, True)
+    firm.staff, firm.budget = 2, 200
+    assert firm.plan == (2, True)
+
+    firm.calculated.clear()
+    firm.budget = 300  # still rich
+    assert firm.plan == (2, True)
+    assert firm.calculated == []
+    firm.budget = 0
+    assert firm.plan == (2, False)
+
+
 def test_computed_property_dirty_check_with_unchanged_parents_skips_recompute():
     """A dirty computed property whose parents are unchanged is not recomputed."""
     calls = []

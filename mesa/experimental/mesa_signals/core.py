@@ -304,6 +304,7 @@ class ComputedState(_HasOwner):
         "is_dirty",
         "name",
         "parents",
+        "reads",
         "value",
     ]
 
@@ -331,6 +332,8 @@ class ComputedState(_HasOwner):
         self.parents: weakref.WeakKeyDictionary[HasEmitters, dict[str, Any]] = (
             weakref.WeakKeyDictionary()
         )
+        # What was read, in order: the owner and the name. Their values are in parents
+        self.reads: list[tuple[WeakRef, str]] = []
         self.dependencies: list[tuple[str, SignalType]] = []
         self._add_dependencies(owner, dependencies or ())
 
@@ -379,10 +382,28 @@ class ComputedState(_HasOwner):
             current_value: the current value of the Observable
 
         """
+        observations = self.parents.setdefault(parent, {})
+        if name not in observations:
+            self.reads.append((WeakRef(parent), name))
+        observations[name] = current_value
+
+    def _has_changed_reads(self) -> bool:
+        """Return whether one of the values that were read has changed.
+
+        They are checked in the order in which they were read, up to the first change.
+        The values after that may not be needed anymore, so they aren't computed.
+        """
+        _EVALUATIONS.append((None, set(), False))  # this isn't a read, see peek
         try:
-            self.parents[parent][name] = current_value
-        except KeyError:
-            self.parents[parent] = {name: current_value}
+            for ref, name in self.reads:
+                parent = ref()
+                if parent is not None and _has_changed(
+                    self.parents[parent][name], getattr(parent, name)
+                ):
+                    return True
+        finally:
+            _EVALUATIONS.pop()
+        return False
 
     def evaluate(self) -> Any:
         """Recompute the value by calling self.func, tracking dependencies as it runs.
@@ -400,8 +421,8 @@ class ComputedState(_HasOwner):
         Returns:
             The newly computed value.
         """
-        old_parents = self.parents
-        self.parents = weakref.WeakKeyDictionary()
+        old_parents, old_reads = self.parents, self.reads
+        self.parents, self.reads = weakref.WeakKeyDictionary(), []
 
         # This evaluation only checks writes against its own reads, so a rate
         # function reading the ContinuousState it drives, while an outer
@@ -410,7 +431,7 @@ class ComputedState(_HasOwner):
         try:
             self.value = self.func(self.owner)
         except Exception:
-            self.parents = old_parents
+            self.parents, self.reads = old_parents, old_reads
             raise
         finally:
             _, reads, _ = _EVALUATIONS.pop()
@@ -449,6 +470,7 @@ class ComputedState(_HasOwner):
                 for parent, attrs in self.parents.items()
             }
         )
+        copied.reads = copy.deepcopy(self.reads, memo)
         return copied
 
     def __getstate__(self) -> dict[str, Any]:
@@ -466,6 +488,7 @@ class ComputedState(_HasOwner):
             "explicit_dependency_changed": self.explicit_dependency_changed,
             "dependencies": self.dependencies,
             "parents": list(self.parents.items()),
+            "reads": self.reads,
         }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -482,6 +505,7 @@ class ComputedState(_HasOwner):
         self.explicit_dependency_changed = state["explicit_dependency_changed"]
         self.dependencies = state["dependencies"]
         self.parents = weakref.WeakKeyDictionary(state["parents"])
+        self.reads = state["reads"]
 
 
 def _handler_key(handler: Callable) -> Hashable:
@@ -564,22 +588,12 @@ def computed_property(
                 setattr(self, wrapper.key, state)
 
             if state.is_dirty:
-                changed = False
-
                 # Check if an explicit dependency or a parent actually changed
-                if state.explicit_dependency_changed or not state.parents:
-                    changed = True
-                else:
-                    for parent, observations in state.parents.items():
-                        for attr, old_val in observations.items():
-                            current_val = getattr(parent, attr)
-                            if _has_changed(old_val, current_val):
-                                changed = True
-                                break
-                        if changed:
-                            break
-
-                if changed:
+                if (
+                    state.explicit_dependency_changed
+                    or not state.parents
+                    or state._has_changed_reads()
+                ):
                     state.evaluate()
 
                 state.is_dirty = False
