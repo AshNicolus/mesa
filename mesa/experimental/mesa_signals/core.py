@@ -401,10 +401,6 @@ class ComputedState(_HasOwner):
                     self.parents[parent][name], getattr(parent, name)
                 ):
                     return True
-        except Exception:
-            # It may not be needed anymore, because of something that isn't an
-            # Observable. If it still is, computing the property raises this again.
-            return True
         finally:
             _EVALUATIONS.pop()
         return False

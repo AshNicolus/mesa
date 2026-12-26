@@ -2841,7 +2841,7 @@ class _Worker(HasEmitters):
 
     @computed_property
     def wage(self):
-        if self.firm.budget > 0 and self.employed and self.wants_money:
+        if self.firm.budget > 0 and self.employed:
             return self.firm.pay
         return 0
 
@@ -2849,7 +2849,6 @@ class _Worker(HasEmitters):
         super().__init__()
         self.firm = firm
         self.employed = True
-        self.wants_money = True
 
 
 @pytest.mark.parametrize("copier", [lambda obj: obj, copy.deepcopy, _pickle_round_trip])
@@ -2876,13 +2875,38 @@ def test_computed_property_does_not_compute_what_it_no_longer_needs(copier):
     assert worker.wage == 50
 
 
-def test_computed_property_that_an_ordinary_attribute_no_longer_needs():
-    """That attribute isn't tracked, so the value is checked, but its error is not raised."""
-    worker = _Worker(_Firm())
-    assert worker.wage == 100
-    worker.wants_money = False
-    worker.firm.staff = 0
-    assert worker.wage == 0
+def test_computed_property_chain_computes_a_failing_value_once():
+    """Computing it again at each step would double the work with every step."""
+    calculated = []
+
+    class Firm(HasEmitters):
+        staff = Observable()
+
+        @computed_property
+        def price(self):
+            calculated.append(self)
+            return (self.supplier.price if self.supplier else 0) + 1 / self.staff
+
+        def __init__(self, supplier=None):
+            super().__init__()
+            self.supplier = supplier
+            self.staff = 1
+
+    firms = [Firm()]
+    for _ in range(4):
+        firms.append(Firm(supplier=firms[-1]))
+    assert firms[-1].price == 5
+
+    calculated.clear()
+    firms[0].staff = 0
+    with pytest.raises(ZeroDivisionError):
+        _ = firms[-1].price
+    assert calculated == firms[:1]
+
+    calculated.clear()
+    firms[0].staff = 2
+    assert firms[-1].price == 4.5
+    assert calculated == firms
 
 
 def test_computed_property_only_depends_on_what_it_reads():
