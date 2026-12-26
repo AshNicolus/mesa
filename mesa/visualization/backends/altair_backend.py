@@ -792,14 +792,14 @@ class AltairBackend(AbstractRenderer):
             An Altair chart of the squares for the property layer.
         """
         width, height = data.shape
-        x = np.repeat(np.arange(width), height)
-        y = np.tile(np.arange(height), width)
+        x_edges, y_edges = self.space_drawer.cell_edges()
+        xmin, xmax, ymin, ymax = self.space_drawer.get_viz_limits()
         df = pd.DataFrame(
             {
-                "x": x - 0.5,
-                "x2": x + 0.5,
-                "y": y - 0.5,
-                "y2": y + 0.5,
+                "x": np.repeat(x_edges[:-1], height),
+                "x2": np.repeat(x_edges[1:], height),
+                "y": np.tile(y_edges[:-1], width),
+                "y2": np.tile(y_edges[1:], width),
                 "value": data.flatten(),
             }
         )
@@ -810,11 +810,9 @@ class AltairBackend(AbstractRenderer):
             alt.Chart(df)
             .mark_rect(opacity=opacity)
             .encode(
-                x=alt.X("x:Q", scale=alt.Scale(domain=[-0.5, width - 0.5], nice=False)),
+                x=alt.X("x:Q", scale=alt.Scale(domain=[xmin, xmax], nice=False)),
                 x2="x2",
-                y=alt.Y(
-                    "y:Q", scale=alt.Scale(domain=[-0.5, height - 0.5], nice=False)
-                ),
+                y=alt.Y("y:Q", scale=alt.Scale(domain=[ymin, ymax], nice=False)),
                 y2="y2",
                 color=color,
             )

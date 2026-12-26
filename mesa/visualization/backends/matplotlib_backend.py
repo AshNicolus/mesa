@@ -765,6 +765,7 @@ class MatplotlibBackend(AbstractRenderer):
 
             # Draw based on space type
             if isinstance(space, OrthogonalGrid):
+                extent = self.space_drawer.get_viz_limits()
                 if color:
                     data = data.T
                     norm = Normalize(vmin=vmin, vmax=vmax, clip=True)
@@ -772,7 +773,7 @@ class MatplotlibBackend(AbstractRenderer):
                     rgba_data = np.full((*data.shape, 4), rgba_color)
                     rgba_data[..., 3] *= normalized_data * alpha
                     rgba_data = np.clip(rgba_data, 0, 1)
-                    image = self.ax.imshow(rgba_data, origin="lower")
+                    image = self.ax.imshow(rgba_data, origin="lower", extent=extent)
                 else:
                     image = self.ax.imshow(
                         data.T,
@@ -781,6 +782,7 @@ class MatplotlibBackend(AbstractRenderer):
                         vmin=vmin,
                         vmax=vmax,
                         origin="lower",
+                        extent=extent,
                     )
                 self._drawn_artists.add(image)
             else:

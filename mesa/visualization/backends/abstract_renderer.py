@@ -140,9 +140,12 @@ class AbstractRenderer(ABC):
         """Get agent position based on space type."""
         if isinstance(space, DiscreteSpace):
             cell = space._cell_of(agent)
-            # Orthogonal grids are drawn in cell coordinates
+            # Orthogonal grids are drawn in cell coordinates, unless they share a plot
             if isinstance(space, OrthogonalGrid):
-                return cell.coordinate
+                drawer = self.space_drawer
+                return (
+                    drawer.corner + (np.array(cell.coordinate) + 0.5) * drawer.cell_size
+                )
             return cell.position
 
         position_of = getattr(space, "_position_of", None)

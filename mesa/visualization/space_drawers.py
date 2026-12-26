@@ -348,11 +348,27 @@ class OrthogonalSpaceDrawer(BaseSpaceDrawer):
         super().__init__(space)
         self.s_default = (180 / max(self.space.width, self.space.height)) ** 2
 
-        # Parameters for visualization limits
-        self.viz_xmin = -0.5
-        self.viz_xmax = self.space.width - 0.5
-        self.viz_ymin = -0.5
-        self.viz_ymax = self.space.height - 0.5
+        # On its own, a grid is drawn in cell coordinates: cell (0, 0) is around (0, 0)
+        self._set_mapping((-0.5, -0.5), (1, 1))
+
+    def use_positions(self):
+        """Draw each cell at its position, so that another space fits on top of it."""
+        self._set_mapping(self.space.origin, self.space.cell_size)
+
+    def _set_mapping(self, corner, cell_size):
+        """Set where the corner of cell (0, 0) is drawn, and how large the cells are."""
+        self.corner, self.cell_size = np.array(corner), np.array(cell_size)
+        size = self.cell_size * (self.space.width, self.space.height)
+        self.viz_xmin, self.viz_ymin = self.corner
+        self.viz_xmax, self.viz_ymax = self.corner + size
+
+    def cell_edges(self):
+        """Return where the edges between the cells are drawn, along x and along y."""
+        shape = self.space.width, self.space.height
+        return tuple(
+            corner + size * np.arange(n + 1)
+            for corner, size, n in zip(self.corner, self.cell_size, shape)
+        )
 
     def draw_matplotlib(self, ax=None, **draw_space_kwargs):
         """Draw the orthogonal grid using matplotlib.
@@ -400,14 +416,15 @@ class OrthogonalSpaceDrawer(BaseSpaceDrawer):
         ax.yaxis.set_major_locator(MaxNLocator(integer=True))
 
         # Draw the grid lines along the cell edges, one collection per direction
+        x_edges, y_edges = self.cell_edges()
         ax.vlines(
-            np.arange(-0.5, self.space.width, 1),
+            x_edges,
             self.viz_ymin,
             self.viz_ymax,
             **line_kwargs,
         )
         ax.hlines(
-            np.arange(-0.5, self.space.height, 1),
+            y_edges,
             self.viz_xmin,
             self.viz_xmax,
             **line_kwargs,
@@ -474,7 +491,7 @@ class OrthogonalSpaceDrawer(BaseSpaceDrawer):
                 "y": float(self.viz_ymin),
                 "y2": float(self.viz_ymax),
             }
-            for x in np.arange(-0.5, self.space.width, 1)
+            for x in self.cell_edges()[0]
         ] + [
             {
                 "x": float(self.viz_xmin),
@@ -482,7 +499,7 @@ class OrthogonalSpaceDrawer(BaseSpaceDrawer):
                 "y": float(y),
                 "y2": float(y),
             }
-            for y in np.arange(-0.5, self.space.height, 1)
+            for y in self.cell_edges()[1]
         ]
         source = pd.DataFrame(grid_lines, columns=["x", "x2", "y", "y2"])
 
