@@ -75,6 +75,13 @@ class Browser:
             json.dumps({**row, "key": 0}, sort_keys=True) for row in self.rows
         )
 
+    @property
+    def painted(self):
+        """What the rows show, in the order in which they are painted."""
+        names = self.spec["usermeta"]["sort"]
+        rows = sorted(self.rows, key=lambda row: [row[name] for name in names])
+        return [{**row, "key": 0} for row in rows]
+
 
 @pytest.fixture
 def run_plot():
@@ -229,16 +236,7 @@ def test_the_browser_has_the_agents_of_the_entry(run_plot):
         assert new.apply(_SpaceUpdates().update(*shown, 0))
         assert browser.looks == new.looks
         assert browser.spec["layer"] == new.spec["layer"]
-        # They are painted in the same order as well
-        names = browser.spec["usermeta"]["sort"]
-        painted, expected = (
-            [
-                {**row, "key": 0}
-                for row in sorted(rows, key=lambda r: [r[n] for n in names])
-            ]
-            for rows in (browser.rows, new.rows)
-        )
-        assert painted == expected
+        assert browser.painted == new.painted
     assert run.time == 14
 
 
@@ -256,6 +254,33 @@ def test_only_changed_agents_are_sent(run_plot):
     assert message["spec"] is None
     assert len(message["add"]) == len(message["remove"]) == 2
     assert updates.update(*shown, 0) is message
+
+
+def test_the_last_agent_in_a_cell_stays_on_top(run_plot):
+    """Also when only an agent below it changes, so that only that one is sent."""
+
+    class Crowd(Model):
+        def __init__(self):
+            super().__init__(rng=1)
+            self.grid = OrthogonalMooreGrid((2, 2), random=self.random)
+            for _ in range(3):
+                Person(self).cell = self.grid[0, 0]
+
+        def step(self):
+            self.agents[0].wealth += 1
+
+    def look(agent):
+        return AgentPortrayalStyle(color=["#0000ff", "#ff0000"][agent.wealth])
+
+    run = run_plot(AltairSpaceView(look), Crowd)
+    updates, browser = _SpaceUpdates(), Browser()
+    for sent in (3, 1):
+        run.take(wait=True)
+        message = updates.update(*run.get_history()[0][0], 0)
+        assert len(message["add"]) == sent
+        assert browser.apply(message)
+    colors = [row["viz_fill_color"] for row in browser.painted]
+    assert colors == ["#ff0000", "#0000ff", "#0000ff"]
 
 
 def test_a_changed_network_gives_a_new_chart(run_plot):

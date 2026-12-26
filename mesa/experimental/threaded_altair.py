@@ -166,10 +166,14 @@ class _SpaceUpdates(_Updates):
             agents | {"color": _to_hex(agents["color"])}, **size
         )
         names, rows, encoding = [], [], None
+        by_cell = isinstance(structure.space, DiscreteSpace)
         if chart is not None:
             # The chart doesn't use what the backend made its colors from
             unused = ["original_color", "original_stroke", "is_filled"]
             data = sanitize_pandas_dataframe(chart.data.drop(columns=unused))
+            if by_cell:
+                # Agents in the same cell are painted in this order
+                data["rank"] = data.groupby(["x", "y"]).cumcount()
             names = list(data)
             rows = zip(*(data[name].tolist() for name in names))
             chart.data = alt.NamedData("rows")
@@ -181,10 +185,10 @@ class _SpaceUpdates(_Updates):
             self._structure, self._encoding = structure, encoding
             layers = [backend.draw_structure(**size), *([chart] if chart else [])]
             view = alt.layer(*layers).configure_view(stroke="black", strokeWidth=1.5)
-            # Agents with the same zorder are painted cell by cell, with the last one
-            # that came into a cell on top, as in a drawing of the whole space
-            by_cell = ["x", "y"] if isinstance(structure.space, DiscreteSpace) else []
-            spec = view.to_dict() | {"usermeta": {"sort": ["order", *by_cell, "key"]}}
+            # Agents with the same zorder are painted cell by cell, and in a cell in the
+            # same order as in a drawing of the whole space
+            sort = ["order", "x", "y", "rank"] if by_cell else ["order", "key"]
+            spec = view.to_dict() | {"usermeta": {"sort": sort}}
 
         before = {} if spec else self._keys
         self._keys = collections.defaultdict(list)
