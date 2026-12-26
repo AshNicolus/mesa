@@ -35,6 +35,7 @@ from mesa.experimental.mesa_signals.signals_util import (
     _AllSentinel,
     _has_changed,
 )
+from mesa.experimental.meta_agents import MetaAgents
 
 
 def test_signal_type_docstrings():
@@ -2807,6 +2808,123 @@ def test_handler_removes_agent_and_pickles_the_model():
     assert restored.agents.get("profit") == [-1]
 
 
+class _Firm(HasEmitters):
+    """Pays its budget to its staff."""
+
+    budget = Observable()
+    staff = Observable()
+
+    @computed_property
+    def pay(self):
+        self.calculated.append("pay")
+        return self.budget / self.staff
+
+    @computed_property
+    def is_rich(self):
+        return self.budget > 50
+
+    @computed_property
+    def plan(self):
+        self.calculated.append("plan")
+        return self.staff, self.is_rich
+
+    def __init__(self):
+        super().__init__()
+        self.calculated = []
+        self.budget = 100
+        self.staff = 1
+
+
+class _Worker(HasEmitters):
+    """Only needs to know what the firm pays while it has a job there."""
+
+    employed = Observable()
+
+    @computed_property
+    def wage(self):
+        if self.firm.budget > 0 and self.employed:
+            return self.firm.pay
+        return 0
+
+    def __init__(self, firm):
+        super().__init__()
+        self.firm = firm
+        self.employed = True
+
+
+@pytest.mark.parametrize("copier", [lambda obj: obj, copy.deepcopy, _pickle_round_trip])
+def test_computed_property_does_not_compute_what_it_no_longer_needs(copier):
+    """What it has read is checked in the order of reading, up to the first change."""
+    worker = _Worker(_Firm())
+    assert worker.wage == 100
+    worker = copier(worker)
+    firm = worker.firm
+
+    # The last worker leaves, so the firm can't calculate what it pays per worker
+    firm.calculated.clear()
+    worker.employed = False
+    firm.staff = 0
+    assert worker.wage == 0
+    assert firm.calculated == []
+
+    # With a worker again it is needed, so the error is raised every time
+    worker.employed = True
+    for _ in range(2):
+        with pytest.raises(ZeroDivisionError):
+            _ = worker.wage
+    firm.staff = 2
+    assert worker.wage == 50
+
+
+def test_computed_property_chain_computes_a_failing_value_once():
+    """Computing it again at each step would double the work with every step."""
+    calculated = []
+
+    class Firm(HasEmitters):
+        staff = Observable()
+
+        @computed_property
+        def price(self):
+            calculated.append(self)
+            return (self.supplier.price if self.supplier else 0) + 1 / self.staff
+
+        def __init__(self, supplier=None):
+            super().__init__()
+            self.supplier = supplier
+            self.staff = 1
+
+    firms = [Firm()]
+    for _ in range(4):
+        firms.append(Firm(supplier=firms[-1]))
+    assert firms[-1].price == 5
+
+    calculated.clear()
+    firms[0].staff = 0
+    with pytest.raises(ZeroDivisionError):
+        _ = firms[-1].price
+    assert calculated == firms[:1]
+
+    calculated.clear()
+    firms[0].staff = 2
+    assert firms[-1].price == 4.5
+    assert calculated == firms
+
+
+def test_computed_property_only_depends_on_what_it_reads():
+    """Not on what those values depend on, also if both have changed."""
+    firm = _Firm()
+    assert firm.plan == (1, True)
+    firm.staff, firm.budget = 2, 200
+    assert firm.plan == (2, True)
+
+    firm.calculated.clear()
+    firm.budget = 300  # still rich
+    assert firm.plan == (2, True)
+    assert firm.calculated == []
+    firm.budget = 0
+    assert firm.plan == (2, False)
+
+
 def test_computed_property_dirty_check_with_unchanged_parents_skips_recompute():
     """A dirty computed property whose parents are unchanged is not recomputed."""
     calls = []
@@ -3337,6 +3455,331 @@ def test_suppressed_object_sends_no_signal_for_its_computed_property():
     assert office.revenue == 100
 
 
+def test_computed_property_signals_keep_order_when_handler_changes_dependency():
+    """Older computed CHANGED signals still arrive before newer ones triggered in a handler."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        _ = person.left
+        person.rent = 10
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 90), (100, 90)]
+
+
+def test_computed_property_signals_keep_order_across_computed_handler():
+    """An upstream computed handler mutating another dependency keeps downstream order."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_tax(signal):
+        _ = person.left
+        person.rent = 10
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("tax", ObservableSignals.CHANGED, on_tax)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 90), (100, 90)]
+
+
+def test_computed_property_signals_keep_order_with_batch_in_handler():
+    """A handler opening a batch during notification flushes older computed signals first."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        _ = person.left
+        with person.batch():
+            person.rent = 10
+            person.rent = 20
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 80), (100, 80)]
+
+
+def test_computed_property_handler_exception_clears_queued_signals():
+    """An exception in a handler still keeps prior order and clears unsent signals."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen_left = []
+    seen_tax = []
+
+    def on_income(signal):
+        _ = person.left
+        person.rent = 10
+        raise RuntimeError("handler failed")
+
+    def on_left(signal):
+        seen_left.append((signal.additional_kwargs["old"], person.left))
+
+    def on_tax(signal):
+        seen_tax.append((signal.additional_kwargs["old"], person.tax))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+    person.observe("tax", ObservableSignals.CHANGED, on_tax)
+
+    with pytest.raises(RuntimeError, match="handler failed"):
+        person.income = 200
+
+    assert seen_left == [(50, 90), (100, 90)]
+    assert seen_tax == []
+    assert not person._unsent
+
+    person.unobserve("income", ObservableSignals.CHANGED, on_income)
+    assert person.tax == 100
+    person.income = 300
+
+    assert seen_tax == [(100, 150)]
+
+
+def test_computed_property_caught_nested_exception_keeps_outer_signal():
+    """Discarding a failed nested signal preserves the outer queued signal."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_rent(signal):
+        if person.rent == 10:
+            raise RuntimeError("rent failed")
+
+    def on_income(signal):
+        _ = person.left
+        with pytest.raises(RuntimeError, match="rent failed"):
+            person.rent = 10
+        _ = person.left
+        person.rent = 20
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("rent", ObservableSignals.CHANGED, on_rent)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 80), (90, 80)]
+    assert not person._unsent
+
+
+def test_cross_object_computed_exception_during_batch_clears_queued_signals():
+    """A raising cross-object computed handler during batch() clears unsent signals."""
+    person = _Taxpayer()
+
+    class Office(HasEmitters):
+        cost = Observable()
+
+        def __init__(self):
+            super().__init__()
+            self.cost = 0
+
+        @computed_property
+        def revenue(self):
+            return person.tax
+
+        @computed_property
+        def net(self):
+            return self.revenue - self.cost
+
+        @computed_property
+        def bonus(self):
+            return person.tax * 0.1
+
+    office = Office()
+    assert (office.revenue, office.net, office.bonus) == (50, 50, 5)
+    seen_net = []
+
+    def on_revenue(signal):
+        _ = office.net
+        office.cost = 10
+        raise RuntimeError("office failed")
+
+    def on_net(signal):
+        seen_net.append((signal.additional_kwargs["old"], office.net))
+
+    office.observe("revenue", ObservableSignals.CHANGED, on_revenue)
+    office.observe("net", ObservableSignals.CHANGED, on_net)
+    on_bonus = Mock()
+    office.observe("bonus", ObservableSignals.CHANGED, on_bonus)
+
+    with pytest.raises(RuntimeError, match="office failed"), person.batch():
+        person.income = 200
+
+    assert seen_net == [(50, 90), (100, 90)]
+    assert not office._unsent
+
+
+def test_computed_property_signals_keep_order_across_nested_changes():
+    """Multiple nested dependency changes deliver computed signals in order."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        _ = person.left
+        person.rent = 10
+
+    def on_rent(signal):
+        if person.rent == 10:
+            _ = person.left
+            person.rent = 20
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("rent", ObservableSignals.CHANGED, on_rent)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 80), (100, 80), (90, 80)]
+    assert not person._unsent
+
+
+def test_computed_property_signals_keep_order_during_flush_mutation():
+    """Mutating a dependency inside a computed handler keeps remaining signals FIFO."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        _ = person.left
+        person.rent = 10
+
+    def on_left(signal):
+        old = signal.additional_kwargs["old"]
+        seen.append((old, person.left))
+        if old == 50:
+            person.rent = 20
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 90), (100, 80), (90, 80)]
+    assert not person._unsent
+
+
+def test_computed_property_signals_keep_order_when_batch_handler_mutates_dependency():
+    """A batch in a handler queues its signals before draining waiting ones."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        if person.rent == 0:
+            _ = person.left
+            with person.batch():
+                person.rent = 10
+                _ = person.left
+
+    def on_left(signal):
+        seen.append(signal.additional_kwargs["old"])
+        if person.rent == 10:
+            person.rent = 20
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [50, 100, 90]
+    assert not person._unsent
+
+
+def test_computed_property_caught_batch_exception_keeps_outer_signal():
+    """An exception while flushing a handler's batch does not drop outer queued signals."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_rent(signal):
+        raise RuntimeError("rent failed")
+
+    def on_income(signal):
+        _ = person.left
+        with pytest.raises(RuntimeError, match="rent failed"), person.batch():
+            person.rent = 10
+
+    def on_left(signal):
+        seen.append(signal.additional_kwargs["old"])
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("rent", ObservableSignals.CHANGED, on_rent)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [50]
+    assert not person._unsent
+
+
+def test_net_zero_batch_leaves_no_empty_unsent_entries():
+    """A batch whose changes cancel out does not leave empty keys in _unsent."""
+    person = _Taxpayer()
+    seen = []
+
+    def on_change(signal):
+        seen.append(signal.name)
+
+    person.observe("income", ObservableSignals.CHANGED, on_change)
+
+    with person.batch():
+        person.income = 200
+        person.income = 100
+
+    assert seen == []
+    assert not person._unsent
+
+    class Bag(HasEmitters):
+        items = ObservableList()
+
+        def __init__(self):
+            super().__init__()
+            self.items = [1, 2]
+
+    bag = Bag()
+    list_seen = []
+
+    def on_list_change(signal):
+        list_seen.append(signal)
+
+    bag.observe("items", ALL, on_list_change)
+
+    with bag.batch():
+        bag.items.append(3)
+        bag.items.pop()
+
+    assert list_seen == []
+    assert not bag._unsent
+
+
 class _Employee(HasEmitters):
     """Base class with a computed property that _Manager extends with super()."""
 
@@ -3590,3 +4033,119 @@ def test_ordinary_property_extends_computed_property(copier):
     owner = copier(owner)
     owner.hours = 2
     assert (owner.income, owner.tax) == (25, 5)
+
+
+def _record_meta_team_signal(self, message):
+    self.model._meta_signal_calls.append(self.name)
+
+
+def test_meta_method_subscribers_all_receive_signals():
+    """Multiple meta-agents subscribing with a meta method each receive signals."""
+    calls = []
+
+    def on_time(self, message):
+        calls.append(self.name)
+
+    model = Model(rng=42)
+    groups = MetaAgents(model)
+    teams = [
+        groups.create(f"Team{i}", [Agent(model)], meta_methods={"on_time": on_time})
+        for i in range(5)
+    ]
+    for team in teams:
+        model.observe("time", ObservableSignals.CHANGED, team.on_time)
+
+    model.run_for(1)
+    assert calls == [f"Team{i}" for i in range(5)]
+
+
+def test_meta_method_deduplicate_and_unobserve():
+    """Subscribing a meta method twice calls it once, and unobserve removes it."""
+    calls = []
+
+    def on_time(self, message):
+        calls.append(self.name)
+
+    model = Model(rng=42)
+    groups = MetaAgents(model)
+    teams = [
+        groups.create(f"Team{i}", [Agent(model)], meta_methods={"on_time": on_time})
+        for i in range(3)
+    ]
+
+    model.observe("time", ObservableSignals.CHANGED, teams[0].on_time)
+    model.observe("time", ObservableSignals.CHANGED, teams[0].on_time)
+    model.observe("time", ObservableSignals.CHANGED, teams[1].on_time)
+    model.observe("time", ObservableSignals.CHANGED, teams[2].on_time)
+
+    model.run_for(1)
+    assert calls == ["Team0", "Team1", "Team2"]
+
+    calls.clear()
+    model.unobserve("time", ObservableSignals.CHANGED, teams[1].on_time)
+    model.run_for(1)
+    assert calls == ["Team0", "Team2"]
+
+
+def test_meta_method_observe_class_and_unobserve_class():
+    """Class-level subscriptions deduplicate and unobserve meta methods."""
+
+    class ObservedModel(Model):
+        pass
+
+    calls = []
+
+    def on_time(self, message):
+        calls.append(self.name)
+
+    model = ObservedModel(rng=42)
+    groups = MetaAgents(model)
+    teams = [
+        groups.create(f"Team{i}", [Agent(model)], meta_methods={"on_time": on_time})
+        for i in range(4)
+    ]
+
+    try:
+        for team in teams:
+            ObservedModel.observe_class("time", ObservableSignals.CHANGED, team.on_time)
+        ObservedModel.observe_class("time", ObservableSignals.CHANGED, teams[0].on_time)
+
+        model.run_for(1)
+        assert calls == [f"Team{i}" for i in range(4)]
+
+        calls.clear()
+        ObservedModel.unobserve_class(
+            "time", ObservableSignals.CHANGED, teams[2].on_time
+        )
+        model.run_for(1)
+        assert calls == ["Team0", "Team1", "Team3"]
+    finally:
+        ObservedModel.clear_all_class_subscriptions("time")
+
+
+def test_meta_method_subscribers_survive_copy_and_pickle():
+    """Deepcopy and pickle preserve subscriptions for all meta-agent methods."""
+    model = Model(rng=42)
+    model._meta_signal_calls = []
+    groups = MetaAgents(model)
+    teams = [
+        groups.create(
+            f"Team{i}",
+            [Agent(model)],
+            meta_methods={"on_time": _record_meta_team_signal},
+        )
+        for i in range(5)
+    ]
+    model._teams = teams
+    for team in teams:
+        model.observe("time", ObservableSignals.CHANGED, team.on_time)
+
+    for restored in (copy.deepcopy(model), pickle.loads(pickle.dumps(model))):  # noqa: S301
+        restored.run_for(1)
+        assert restored._meta_signal_calls == [f"Team{i}" for i in range(5)]
+        restored.unobserve(
+            "time", ObservableSignals.CHANGED, restored._teams[0].on_time
+        )
+        restored._meta_signal_calls.clear()
+        restored.run_for(1)
+        assert restored._meta_signal_calls == [f"Team{i}" for i in range(1, 5)]

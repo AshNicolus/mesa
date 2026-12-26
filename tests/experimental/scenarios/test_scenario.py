@@ -1,6 +1,7 @@
 """Tests for the Scenario class and the rescale_samples utility."""
 
 import copy
+import json
 import pickle
 
 import numpy as np
@@ -58,6 +59,37 @@ def test_scenario():
     assert [scenario.rng.random() for _ in range(5)] == [
         rebuilt.rng.random() for _ in range(5)
     ]
+
+
+@pytest.mark.parametrize("seed", [[np.int64(1), 2], (np.int64(1), 2)])
+def test_scenario_json_round_trip_numpy_seed_sequence(seed):
+    """A scenario seeded with NumPy integers in a list or tuple survives JSON."""
+    scenario = Scenario(rng=seed)
+    rebuilt = Scenario.from_dict(json.loads(json.dumps(scenario.to_dict())))
+
+    assert [scenario.rng.random() for _ in range(5)] == [
+        rebuilt.rng.random() for _ in range(5)
+    ]
+
+
+@pytest.mark.parametrize("int_type", [int, np.int32, np.int64, np.uint8])
+def test_scenario_ids_are_python_ints(int_type):
+    """NumPy integer ids become Python ints, so to_dict can be written as JSON."""
+    scenario = Scenario(rng=42, scenario_id=int_type(3), replication_id=int_type(1))
+    assert type(scenario.scenario_id) is int
+    assert type(scenario.replication_id) is int
+
+    data = json.loads(json.dumps(scenario.to_dict()))
+    assert data["scenario_id"] == 3
+    assert data["replication_id"] == 1
+
+
+@pytest.mark.parametrize("name", ["scenario_id", "replication_id"])
+@pytest.mark.parametrize("value", [1.0, "1", True])
+def test_scenario_rejects_non_integer_ids(name, value):
+    """An id that is a float, a string or a boolean raises a TypeError."""
+    with pytest.raises(TypeError, match=f"{name} must be an integer"):
+        Scenario(**{name: value})
 
 
 def test_scenario_serialization():

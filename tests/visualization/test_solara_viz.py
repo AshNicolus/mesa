@@ -1115,7 +1115,7 @@ def test_solara_viz_renders_spawning_agents(backend):
     assert renderer.agent_mesh is None
 
     # Step the model: agent spawns
-    model.step()
+    model.run_for(1)
     assert len(model.agents) == 1
 
     # Re-render in SolaraViz
@@ -1172,13 +1172,13 @@ def test_solara_viz_population_recovery(backend):
     assert renderer.agent_mesh is not None
 
     # Step 1: population drops to 0
-    model.step()
+    model.run_for(1)
     assert len(model.agents) == 0
     solara.render(SolaraViz(model, renderer, components=[]), handle_error=False)
     assert renderer.agent_mesh is None
 
     # Step 2: population recovers
-    model.step()
+    model.run_for(1)
     assert len(model.agents) == 1
     solara.render(SolaraViz(model, renderer, components=[]), handle_error=False)
     if backend == "matplotlib":
@@ -1409,15 +1409,15 @@ def test_console_history_after_reexecuting_command():
     recalled = []
 
     console.execute_code("model.time", lambda _: None)
-    console.execute_code("model.step()", lambda _: None)
+    console.execute_code("model.run_for(1)", lambda _: None)
 
     console.prev_command("", recalled.append)
-    assert recalled[-1] == "model.step()"
+    assert recalled[-1] == "model.run_for(1)"
 
     console.execute_code(recalled[-1], lambda _: None)
     console.prev_command("", recalled.append)
 
-    assert recalled[-1] == "model.step()"
+    assert recalled[-1] == "model.run_for(1)"
 
 
 def test_console_history_restores_current_input_after_execution():
@@ -1484,7 +1484,7 @@ def test_console_multiline_completion_triggers_force_update(monkeypatch):
     monkeypatch.setattr(command_console, "force_update", fake_force_update)
 
     console.execute_code("for _ in range(3):", lambda _: None)
-    console.execute_code("    model.step()", lambda _: None)
+    console.execute_code("    model.run_for(1)", lambda _: None)
     updates_before_completion = updates
 
     console.execute_code("", lambda _: None)
@@ -1552,7 +1552,7 @@ def test_console_exit_shows_as_an_error():
     inputs = []
 
     console.execute_code("exit()", inputs.append)
-    console.execute_code("model.step()", inputs.append)
+    console.execute_code("model.run_for(1)", inputs.append)
 
     exit_entry, step_entry = console.get_entries()
     assert exit_entry.is_error
@@ -1711,7 +1711,7 @@ def test_solara_viz_property_layer_visibility_recovers(backend, initially_visibl
     try:
         assert has_overlay() == initially_visible
         for _ in range(3):
-            model.step()
+            model.run_for(1)
             force_update()
             assert has_overlay() == bool(model.grid.property_layers["water"].any())
     finally:
@@ -2100,5 +2100,44 @@ def test_space_renderer_without_structure_stays_empty(backend):
             assert not renderer.canvas.collections
         else:
             assert rc.find(VegaLite).widget.spec["mark"]["type"] == "point"
+    finally:
+        rc.close()
+
+
+def _use_threads_checkbox(rc):
+    return rc.find(vw.Checkbox, label="Use Threads").widget
+
+
+def test_use_threads_is_locked_while_playing():
+    """Use Threads can only be changed while the model is not playing."""
+    rc = _render_controller(mesa.Model(rng=42))
+    try:
+        assert not _use_threads_checkbox(rc).disabled
+
+        _button(rc, "▶").click()
+        assert _use_threads_checkbox(rc).disabled
+
+        _button(rc, "❚❚").click()
+        assert not _use_threads_checkbox(rc).disabled
+    finally:
+        rc.close()
+
+
+def test_use_threads_is_unlocked_when_model_stops_itself():
+    """A model that stops during a play leaves the checkbox usable."""
+
+    class StoppingModel(mesa.Model):
+        def step(self):
+            self.stop()
+
+    rc = _render_controller(StoppingModel(rng=42))
+    try:
+        _button(rc, "▶").click()
+
+        deadline = time.monotonic() + 10
+        while _use_threads_checkbox(rc).disabled and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert not _use_threads_checkbox(rc).disabled
     finally:
         rc.close()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import abc
 import operator
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 
 import numpy as np
@@ -12,44 +12,49 @@ import pyarrow as pa
 
 from mesa.agent import Agent
 from mesa.agentset import AbstractAgentSet
-from mesa.experimental.data_collection import BaseDataRecorder
 from mesa.experimental.data_collection.agent_columns import (
     AgentTables,
     _check_rows,
     declared_columns,
 )
-from mesa.experimental.data_collection.recording_policy import RecordingPolicy
+from mesa.experimental.data_collection.recording_policy import (
+    TIME_TOLERANCE,
+    find_first_index,
+    find_grid_time,
+)
 from mesa.experimental.data_collection.snapshot import (
     TIME_FIELD,
     ColumnTypeError,
     Snapshot,
+    is_plain_value,
     to_arrow_array,
     to_arrow_schema,
     to_arrow_type,
 )
 from mesa.experimental.scenarios.store import ID_COLUMNS
+from mesa.time.events import Schedule, check_interval
 
 if TYPE_CHECKING:
     from mesa.model import Model
 
 __all__ = [
-    "AgentDataSet",
-    "BaseDataSet",
-    "DataRegistry",
-    "DataSet",
-    "ModelDataSet",
-    "NumpyAgentDataSet",
-    "TableDataSet",
+    "AgentState",
+    "BaseState",
+    "ModelState",
+    "NumpyAgentState",
+    "State",
+    "StateRegistry",
+    "TableState",
 ]
 
 SchemaLike = pa.Schema | Mapping[str, Any]
 
 
 @runtime_checkable
-class DataSet(Protocol):
+class State(Protocol):
     """Protocol for all data collection classes.
 
-    All datasets raise RuntimeError if accessed after being closed.
+    All states raise RuntimeError if accessed after being closed.
     """
 
     name: str
@@ -63,17 +68,11 @@ class DataSet(Protocol):
         ...
 
     def take_snapshot(self, time: float) -> Snapshot:
-        """Return a snapshot of the dataset at the given time."""
+        """Return a snapshot of the state at the given time."""
         ...
 
     def close(self):
-        """Close the dataset."""
-        ...
-
-    def record(
-        self, recorder: BaseDataRecorder, policy: RecordingPolicy | None = None
-    ) -> DataSet:
-        """Record the collected data."""
+        """Close the state."""
         ...
 
 
@@ -85,15 +84,15 @@ def _as_list(fields: str | list[str] | None) -> list[str]:
     return fields
 
 
-class BaseDataSet(abc.ABC):
-    """Abstract base class for data sets.
+class BaseState(abc.ABC):
+    """Abstract base class for states.
 
-    A dataset gives a snapshot of its data with :meth:`take_snapshot`. The
+    A state gives a snapshot of its data with :meth:`take_snapshot`. The
     snapshot is a :class:`pyarrow.RecordBatch` whose first column is ``time``.
     Subclasses only build their own columns, in :meth:`_collect_columns`.
 
     Args:
-        name: the name of the data set
+        name: the name of the state
         fields: the fields to collect
         schema: the types of the fields, as a mapping from field name to type or
             as a :class:`pyarrow.Schema`. A type is ``int``, ``float``, ``bool``,
@@ -130,17 +129,17 @@ class BaseDataSet(abc.ABC):
         fields: str | list[str] | None = None,
         schema: SchemaLike | None = None,
     ):
-        """Initialize a base data set."""
+        """Initialize a base state."""
         self.name = name
         fields = _as_list(fields)
         reserved = [field for field in fields if field in self.reserved_names]
         if reserved:
             raise ValueError(
-                f"DataSet '{name}' can't have fields named {reserved}; these names "
+                f"State '{name}' can't have fields named {reserved}; these names "
                 f"are reserved: {sorted(self.reserved_names)}"
             )
         if len(set(fields)) != len(fields):
-            raise ValueError(f"DataSet '{name}' has fields with the same name")
+            raise ValueError(f"State '{name}' has fields with the same name")
         self._attributes = fields
         # Where the type of each typed column came from, for error messages
         self._type_origins: dict[str, str] = {}
@@ -148,7 +147,7 @@ class BaseDataSet(abc.ABC):
             to_arrow_schema(
                 [*self._key_columns, *fields], schema, fixed=self._key_columns
             ),
-            "the schema of the dataset",
+            "the schema of the state",
         )
         self._closed = False
 
@@ -166,13 +165,13 @@ class BaseDataSet(abc.ABC):
         return self._schema.names
 
     def take_snapshot(self, time: float) -> Snapshot:
-        """Return a snapshot of the dataset at the given time.
+        """Return a snapshot of the state at the given time.
 
         Args:
             time: the time of the snapshot
 
         Raises:
-            RuntimeError: if the dataset has been closed
+            RuntimeError: if the state has been closed
             TypeError: if a value doesn't fit the type of its column
 
         """
@@ -184,7 +183,7 @@ class BaseDataSet(abc.ABC):
         """Return the values of each column, keyed by column name.
 
         The values of a column are a sequence, a one-dimensional NumPy array,
-        or an Arrow array. Each dataset collects them in the way that is
+        or an Arrow array. Each state collects them in the way that is
         fastest for its data.
         """
 
@@ -205,7 +204,7 @@ class BaseDataSet(abc.ABC):
             )
         except ValueError as error:  # pa.ArrowInvalid is a ValueError as well
             raise ValueError(
-                f"DataSet '{self.name}' collected columns of unequal length"
+                f"State '{self.name}' collected columns of unequal length"
             ) from error
         if schema is not None:
             self._set_schema(schema, f"the snapshot at time {time}")
@@ -225,12 +224,12 @@ class BaseDataSet(abc.ABC):
             None if the schema stays the same
 
         Raises:
-            ValueError: if the columns are not exactly the dataset's columns
+            ValueError: if the columns are not exactly the state's columns
             TypeError: if values don't fit the type of their column
         """
         if columns.keys() != self._column_names:
             raise ValueError(
-                f"DataSet '{self.name}' collected the columns "
+                f"State '{self.name}' collected the columns "
                 f"{sorted(columns)}, but its columns are {sorted(self._column_names)}"
             )
         arrays = []
@@ -240,12 +239,12 @@ class BaseDataSet(abc.ABC):
                 array = to_arrow_array(columns[name], arrow_type)
             except ColumnTypeError as error:
                 raise TypeError(
-                    f"Can't store column '{name}' of DataSet '{self.name}' {when}: "
+                    f"Can't store column '{name}' of State '{self.name}' {when}: "
                     f"{error}. {self._explain_type(name, error)}"
                 ) from None
             except TypeError as error:
                 raise TypeError(
-                    f"Can't store column '{name}' of DataSet '{self.name}' {when}: "
+                    f"Can't store column '{name}' of State '{self.name}' {when}: "
                     f"{error}"
                 ) from None
             changed = changed or array.type != arrow_type
@@ -268,15 +267,15 @@ class BaseDataSet(abc.ABC):
         missing = ""
         if pa.types.is_floating(error.source):
             missing = " NaN is a float as well, so use None for a missing value."
-        if origin == "the schema of the dataset":
-            explanation = "Its type was given in the schema of the dataset."
+        if origin == "the schema of the state":
+            explanation = "Its type was given in the schema of the state."
             if fractions:
                 explanation += (
                     " If it should hold fractions, give it the type float instead."
                 )
             return explanation + missing
         explanation = (
-            f"The schema of the dataset doesn't give it a type, so its type was "
+            f"The schema of the state doesn't give it a type, so its type was "
             f"fixed by its first value, in {origin}."
         )
         if fractions:
@@ -287,7 +286,7 @@ class BaseDataSet(abc.ABC):
         else:
             explanation += (
                 " A column holds values of one type, so either keep its values of "
-                "that type or give it a type in the schema of the dataset."
+                "that type or give it a type in the schema of the state."
             )
         return explanation + missing
 
@@ -312,49 +311,42 @@ class BaseDataSet(abc.ABC):
         self._column_names = frozenset(schema.names)
 
     def _check_closed(self):
-        """Check to see if the data set has been closed."""
+        """Check to see if the state has been closed."""
         if self._closed:
-            raise RuntimeError(f"DataSet '{self.name}' has been closed")
+            raise RuntimeError(f"State '{self.name}' has been closed")
 
     def close(self):
-        """Cleanup and close the data set."""
+        """Cleanup and close the state."""
         self._closed = True
 
-    def record(
-        self, recorder: BaseDataRecorder, policy: RecordingPolicy | None = None
-    ) -> DataSet:
-        """Record the collected data."""
-        recorder.add_dataset(self, policy=policy)
-        return self
 
-
-class _AttributeDataSet(BaseDataSet):
-    """A dataset that reads its fields as attributes of objects."""
+class _AttributeState(BaseState):
+    """A state that reads its fields as attributes of objects."""
 
     def __init__(self, name, *, fields=None, schema=None):
         super().__init__(name, fields=fields, schema=schema)
         self._collector = operator.attrgetter(*self.columns)
 
     def close(self):
-        """Close the data set."""
+        """Close the state."""
         super().close()
         self._collector = None
 
 
-class AgentDataSet[A: Agent](_AttributeDataSet):
-    """Data set for agents data.
+class AgentState[A: Agent](_AttributeState):
+    """State for agents data.
 
     A snapshot has one row per agent, with ``unique_id`` as its first column
     after ``time``.
 
     Args:
-        name: the name of the data set
+        name: the name of the state
         agents: the agents to collect data from
         fields: fields to collect
-        schema: the types of the fields, see :class:`BaseDataSet`
+        schema: the types of the fields, see :class:`BaseState`
     """
 
-    reserved_names = BaseDataSet.reserved_names | {"unique_id"}
+    reserved_names = BaseState.reserved_names | {"unique_id"}
     _key_columns: ClassVar[dict[str, pa.DataType]] = {"unique_id": pa.int64()}
 
     def __init__(
@@ -365,7 +357,7 @@ class AgentDataSet[A: Agent](_AttributeDataSet):
         fields: str | list[str] | None = None,
         schema: SchemaLike | None = None,
     ):
-        """Init. of AgentDataSet."""
+        """Init. of AgentState."""
         super().__init__(name, fields=fields, schema=schema)
         self.agents = agents
 
@@ -383,21 +375,21 @@ class AgentDataSet[A: Agent](_AttributeDataSet):
         return dict(zip(self.columns, zip(*rows)))
 
     def close(self):
-        """Close the data set."""
+        """Close the state."""
         super().close()
         self.agents = None
 
 
-class ModelDataSet[M: Model](_AttributeDataSet):
-    """Data set for model data.
+class ModelState[M: Model](_AttributeState):
+    """State for model data.
 
     A snapshot has a single row.
 
     Args:
-        name: the name of the data set
+        name: the name of the state
         model: the model to collect data from
         fields: the fields to collect.
-        schema: the types of the fields, see :class:`BaseDataSet`
+        schema: the types of the fields, see :class:`BaseState`
 
     """
 
@@ -409,13 +401,13 @@ class ModelDataSet[M: Model](_AttributeDataSet):
         *,
         schema: SchemaLike | None = None,
     ):
-        """Init of ModelDataSet."""
+        """Init of ModelState."""
         super().__init__(name, fields=fields, schema=schema)
         self.model = model
 
     @property
     def data(self) -> dict[str, Any]:
-        """Return the data of the dataset."""
+        """Return the data of the state."""
         self._check_closed()
         values = self._collector(self.model)
         if len(self._attributes) == 1:
@@ -427,28 +419,78 @@ class ModelDataSet[M: Model](_AttributeDataSet):
         return {name: (value,) for name, value in self.data.items()}
 
     def close(self):
-        """Close the data set."""
+        """Close the state."""
         super().close()
         self.model = None
 
 
-class TableDataSet(BaseDataSet):
-    """A Table DataSet.
+class TableState(BaseState):
+    """A state that consists of rows, which the model adds and removes itself.
 
-    Rows are added with :meth:`add_row`. A snapshot holds the rows added since
-    a given row, and its ``time`` column is the time of the snapshot, not of the
-    rows. A table that needs its own times uses a field such as ``event_time``.
+    A snapshot copies the rows that are in the table at that moment, and its
+    ``time`` column is the time of the snapshot, not of the rows. A table that
+    needs its own times uses a field such as ``event_time``.
 
-    Rows added before the run is stopped are kept even when the stop falls
-    between two recording times, with the time of the stop as their ``time``.
+    Rows stay in the table until they are removed. That can be done by hand with
+    :meth:`remove_rows` and :meth:`clear`, or with a ``clear_schedule``. A table
+    with a schedule is cleared just before model time moves past a time of the
+    schedule. Recorders have copied the table by then, and nothing has happened
+    yet at the new time.
+
+    To record every row once, as for trades or deaths, clear the table at the same
+    times as it is recorded. So use the same interval, and also the same start. If
+    it is recorded more often, rows are recorded again. If it is recorded less
+    often, or at other times, rows are cleared before they are recorded.
+
+    The times of the schedule are found in the same way as the recording times of
+    a :class:`RecordingPolicy`. ``Schedule(interval=7, start=30)`` clears the table
+    at 30, 37, 44 and so on. Without a ``start`` the times begin at 0, and not one
+    interval from now as for a recurring event. If the interval is a function, it
+    is called with the model each time the table is cleared.
+
+    A table that is cleared by hand should be recorded by hand as well, with
+    ``interval=None``. A policy with an interval can record the same time again
+    after the table was cleared, and then replaces the rows by an empty table.
 
     The type of each field is fixed by the schema, or else by the first row in
     which the field has a value. A row that doesn't fit raises when it is added.
 
     Args:
-        name: the name of the data set
+        name: the name of the state
         fields: string or list of strings specifying the columns
-        schema: the types of the fields, see :class:`BaseDataSet`
+        clear_schedule: the :class:`~mesa.time.Schedule` for clearing the table, or
+            None to keep the rows until the model removes them. With None, every
+            recording holds the whole table again, so use a Schedule for events such
+            as trades or deaths. It has no default, because either choice gives
+            wrong data for some tables.
+        schema: the types of the fields, see :class:`BaseState`
+
+    Examples:
+        Record every death once::
+
+            deaths = model.states.track_table(
+                "deaths", ["agent_id", "cause"], clear_schedule=Schedule(interval=1)
+            )
+            recorder.record(deaths)
+
+        Start later, for example after a warm-up. Clearing and recording need the
+        same start::
+
+            arrivals = model.states.track_table(
+                "arrivals", "nr", clear_schedule=Schedule(interval=7, start=30)
+            )
+            recorder.record(arrivals, interval=7, start_time=30)
+
+        Also record the rows since the last recording when the run stops::
+
+            class MyModel(Model):
+                def __init__(self):
+                    super().__init__()
+                    self.recorder = Recorder(self)
+                    self.observe("model", ModelSignals.RUN_ENDED, self.record_end)
+
+                def record_end(self, signal):
+                    self.recorder.record_now()
 
     """
 
@@ -457,12 +499,22 @@ class TableDataSet(BaseDataSet):
         name,
         fields: str | list[str] | None = None,
         *,
+        clear_schedule: Schedule | None,
         schema: SchemaLike | None = None,
     ):
         """Init."""
+        if clear_schedule is not None and not isinstance(clear_schedule, Schedule):
+            raise TypeError(
+                f"clear_schedule must be a Schedule or None, got {clear_schedule!r}"
+            )
         super().__init__(name, fields=fields, schema=schema)
         self.fields = self._attributes
         self.rows = []
+        self.clear_schedule = clear_schedule
+        # The first time of the schedule that model time has not moved past, or
+        # None if there is none. Its index counts the times of the schedule.
+        self._next_clear_time: float | None = None
+        self._next_clear_index = 0
 
     def add_row(self, row: dict[str, Any]):
         """Add a row to the table.
@@ -471,7 +523,7 @@ class TableDataSet(BaseDataSet):
             row: the row to add
 
         Raises:
-            RuntimeError: if the dataset has been closed
+            RuntimeError: if the state has been closed
             ValueError: if the row is empty
             ValueError: if the row is missing required fields
             ValueError: if the row contains unexpected fields
@@ -499,81 +551,135 @@ class TableDataSet(BaseDataSet):
 
         row_to_add = {k: row[k] for k in self.fields}
         # Checking the row also fixes the type of fields that get their first value.
-        _, schema = self._convert_columns(
-            {k: (v,) for k, v in row_to_add.items()}, "in the added row"
-        )
-        if schema is not None:
-            self._set_schema(schema, "an added row")
+        if not all(is_plain_value(row[name], type_) for name, type_ in self._fields):
+            _, schema = self._convert_columns(
+                {k: (v,) for k, v in row_to_add.items()}, "in the added row"
+            )
+            if schema is not None:
+                self._set_schema(schema, "an added row")
         self.rows.append(row_to_add)
 
     @property
     def data(self) -> list[dict[str, Any]]:
-        """Return the data of the dataset.
+        """Return the data of the state.
 
         This is the live list of rows, not a copy.
         """
         self._check_closed()
         return self.rows
 
-    def get_rows_since(self, index: int) -> list[dict[str, Any]]:
-        """Return the rows added since the given row index.
-
-        Rows are only ever appended, so a row index identifies a position in
-        the table that stays valid. The returned list is new, but the row dicts
-        are shared with the dataset.
+    def remove_rows(self, condition: Callable[[dict[str, Any]], bool]) -> None:
+        """Remove the rows for which the condition is true.
 
         Args:
-            index: the number of rows already seen
+            condition: a function that gets a row and returns whether to remove it
 
         Raises:
-            RuntimeError: if the dataset has been closed
+            RuntimeError: if the state has been closed
 
         """
         self._check_closed()
-        return self.rows[index:]
+        self.rows[:] = [row for row in self.rows if not condition(row)]
 
-    def take_snapshot(self, time: float, since: int = 0) -> Snapshot:
-        """Return a snapshot of the rows added since the given row index.
-
-        Args:
-            time: the time of the snapshot
-            since: the number of rows already seen
+    def clear(self) -> None:
+        """Remove all rows.
 
         Raises:
-            RuntimeError: if the dataset has been closed
+            RuntimeError: if the state has been closed
 
         """
         self._check_closed()
-        return self._build_snapshot(time, self._collect_columns(since))
+        self.rows.clear()
 
-    def _collect_columns(self, since: int = 0) -> dict[str, Any]:
-        rows = self.rows[since:]
-        return {field: [row[field] for row in rows] for field in self.fields}
+    def take_snapshot(self, time: float) -> Snapshot:
+        """Return a snapshot of the rows in the table at the given time.
+
+        Args:
+            time: the time of the snapshot. If the table will be cleared before
+                this time, the snapshot is empty. A recorder uses this when several
+                recording times come before the next event.
+
+        Raises:
+            RuntimeError: if the state has been closed
+
+        """
+        if self._is_cleared_before(time):
+            self._check_closed()
+            return self._build_snapshot(time, dict.fromkeys(self.fields, ()))
+        return super().take_snapshot(time)
+
+    def _collect_columns(self) -> dict[str, Any]:
+        return {field: [row[field] for row in self.rows] for field in self.fields}
+
+    def _is_cleared_before(self, time: float) -> bool:
+        """Return whether a time of the schedule comes before the given time."""
+        next_time = self._next_clear_time
+        return next_time is not None and next_time < time - TIME_TOLERANCE
+
+    def _start_schedule(self, model: Model) -> None:
+        """Find the first time to clear the table, from the current time on."""
+        schedule = self.clear_schedule
+        if callable(schedule.interval):
+            # There are no fixed times, so a table made later starts from there
+            start = 0 if schedule.start is None else schedule.start
+            self._next_clear_time = max(start, model.time)
+        self._next_clear_index, self._next_clear_time = self._find_next_clear(
+            model, model.time
+        )
+
+    def _find_next_clear(self, model: Model, time: float) -> tuple[int, float | None]:
+        """Return the index and time of the first clearing time from ``time`` on.
+
+        The time is None if the schedule has ended by then. This doesn't change the
+        table, because an interval that is a function can raise.
+        """
+        schedule = self.clear_schedule
+        if not callable(schedule.interval):
+            start = 0 if schedule.start is None else schedule.start
+            index = find_first_index(time, start, schedule.interval)
+            next_time = find_grid_time(index, start, schedule.interval)
+            return index, None if self._has_ended(index, next_time) else next_time
+
+        index, next_time = self._next_clear_index, self._next_clear_time
+        while next_time < time - TIME_TOLERANCE:
+            index += 1
+            if self._has_ended(index, next_time):  # no need to call the function
+                return index, None
+            interval = check_interval(schedule.interval(model))
+            next_time = find_grid_time(1, next_time, interval)
+        return index, None if self._has_ended(index, next_time) else next_time
+
+    def _has_ended(self, index: int, time: float) -> bool:
+        """Return whether the schedule ended before the time with this index."""
+        schedule = self.clear_schedule
+        return (schedule.count is not None and index >= schedule.count) or (
+            schedule.end is not None and time > schedule.end + TIME_TOLERANCE
+        )
 
     def close(self):
-        """Close the data set."""
+        """Close the state."""
         super().close()
         self.rows = None
 
 
-class NumpyAgentDataSet[A: Agent](BaseDataSet):
+class NumpyAgentState[A: Agent](BaseState):
     """The NumPy columns of agent attributes declared with ``AgentColumn``.
 
-    The dataset records columns; it does not hold them. They belong to the
+    The state records columns; it does not hold them. They belong to the
     model: every agent whose class declares columns has a row from the moment
-    it is created, so it does not matter whether the dataset is created before
-    or after the agents. The dataset selects the columns of ``fields`` for the
+    it is created, so it does not matter whether the state is created before
+    or after the agents. The state selects the columns of ``fields`` for the
     agents of ``agent_type`` and of its subclasses. The type of each column
     follows from the dtype it was declared with.
 
     To read or change the values of all agents, use the table of the class,
-    with or without a dataset::
+    with or without a state::
 
         table = model.agent_tables[MoneyAgent]
         table.update(lambda t: {"wealth": t["wealth"] + 1})
 
     Args:
-        name: Name of the dataset
+        name: Name of the state
         agent_type: The agent class whose columns to select
         fields: names of attributes declared with ``AgentColumn`` on the class;
             all declared attributes if None
@@ -585,7 +691,7 @@ class NumpyAgentDataSet[A: Agent](BaseDataSet):
 
     """
 
-    reserved_names = BaseDataSet.reserved_names | {"unique_id"}
+    reserved_names = BaseState.reserved_names | {"unique_id"}
     _key_columns: ClassVar[dict[str, pa.DataType]] = {"unique_id": pa.int64()}
 
     def __init__(
@@ -596,9 +702,9 @@ class NumpyAgentDataSet[A: Agent](BaseDataSet):
         *,
         tables: AgentTables,
     ):
-        """Initialize the dataset."""
+        """Initialize the state."""
         declared = declared_columns(agent_type)
-        # its agents would get no rows, and the dataset would stay empty
+        # its agents would get no rows, and the state would stay empty
         _check_rows(agent_type, declared)
         if fields is None:
             fields = list(declared)
@@ -649,9 +755,9 @@ class NumpyAgentDataSet[A: Agent](BaseDataSet):
         return self._table.unique_ids
 
     def close(self):
-        """Close the data set. The columns stay with the model and its agents."""
+        """Close the state. The columns stay with the model and its agents."""
         super().close()
-        # a closed dataset that is kept must not keep the model alive
+        # a closed state that is kept must not keep the model alive
         self._table = None
 
     @property
@@ -666,46 +772,72 @@ class NumpyAgentDataSet[A: Agent](BaseDataSet):
 
     def __repr__(self) -> str:
         """Return string representation."""
-        return f"NumpyAgentDataSet(name={self.name!r}, active={len(self)})"
+        return f"NumpyAgentState(name={self.name!r}, active={len(self)})"
 
 
-class DataRegistry:
-    """A registry for data sets."""
+class StateRegistry:
+    """A registry for states."""
 
-    def __init__(self, model: Model | None = None):
+    def __init__(self, model: Model):
         """Initialize the registry.
 
         Args:
             model: the model the registry belongs to.
         """
         self.model = model
-        self.datasets = {}
+        self._states = {}
+        # the TableStates that are cleared on a schedule
+        self._scheduled_tables: list[TableState] = []
 
-    def add_dataset(self, dataset: DataSet):
-        """Add a dataset to the registry.
+    def add_state(self, state: State):
+        """Add a state to the registry.
 
         Args:
-            dataset: the dataset to register
+            state: the state to register
 
         Raises:
-            RuntimeError: if a dataset with the same name is already registered
+            RuntimeError: if a state with the same name is already registered
 
         """
-        self._check_name_is_free(dataset.name)
-        self.datasets[dataset.name] = dataset
+        self._check_name_is_free(state.name)
+        self._register(state)
 
-    def create_dataset(
-        self, dataset_type, name, *args, fields: str | list[str] | None = None, **kwargs
-    ) -> DataSet:
-        """Create a dataset of the specified type and add it to the registry."""
+    def create_state(
+        self, state_type, name, *args, fields: str | list[str] | None = None, **kwargs
+    ) -> State:
+        """Create a state of the specified type and add it to the registry."""
         self._check_name_is_free(name)
-        dataset = dataset_type(name, *args, fields=fields, **kwargs)
-        self.datasets[name] = dataset
-        return dataset
+        state = state_type(name, *args, fields=fields, **kwargs)
+        self._register(state)
+        return state
 
     def _check_name_is_free(self, name: str) -> None:
-        if name in self.datasets:
-            raise RuntimeError(f"Dataset '{name}' already registered")
+        if name in self._states:
+            raise RuntimeError(f"State '{name}' already registered")
+
+    def _register(self, state: State) -> None:
+        self._states[state.name] = state
+        if isinstance(state, TableState) and state.clear_schedule is not None:
+            state._start_schedule(self.model)
+            self._scheduled_tables.append(state)
+
+    def _move_time(self, new_time: float) -> None:
+        """Clear the tables whose schedule says so, just before time changes.
+
+        The model calls this itself, rather than the tables listening to the change
+        of time. Otherwise it would depend on the order of the handlers whether a
+        row that a handler adds at the new time is cleared as well.
+        """
+        due = [
+            table
+            for table in self._scheduled_tables
+            if not table._closed and table._is_cleared_before(new_time)
+        ]
+        # If an interval is a function that raises, no table has lost its rows yet
+        next_clears = [table._find_next_clear(self.model, new_time) for table in due]
+        for table, (index, time) in zip(due, next_clears, strict=True):
+            table.clear()
+            table._next_clear_index, table._next_clear_time = index, time
 
     def track_agents(
         self,
@@ -714,37 +846,59 @@ class DataRegistry:
         fields: str | list[str] | None = None,
         *,
         schema: SchemaLike | None = None,
-    ) -> AgentDataSet:
+    ) -> AgentState:
         """Track the specified fields for the agents in the AgentSet.
 
         Args:
             agents: the agents to collect data from
-            name: name of the dataset
+            name: name of the state
             fields: attribute names to track
-            schema: the types of the fields, see :class:`BaseDataSet`
+            schema: the types of the fields, see :class:`BaseState`
         """
-        return self.create_dataset(
-            AgentDataSet, name, agents, fields=fields, schema=schema
-        )
+        return self.create_state(AgentState, name, agents, fields=fields, schema=schema)
 
     def track_model(
         self,
-        model: Model,
         name: str,
         fields: str | list[str] | None = None,
         *,
         schema: SchemaLike | None = None,
-    ) -> ModelDataSet:
+    ) -> ModelState:
         """Track the specified fields in the model.
 
         Args:
-            model: the model to collect data from
-            name: name of the dataset
+            name: name of the state
             fields: attribute names to track
-            schema: the types of the fields, see :class:`BaseDataSet`
+            schema: the types of the fields, see :class:`BaseState`
         """
-        return self.create_dataset(
-            ModelDataSet, name, model, fields=fields, schema=schema
+        return self.create_state(
+            ModelState, name, self.model, fields=fields, schema=schema
+        )
+
+    def track_table(
+        self,
+        name: str,
+        fields: str | list[str] | None = None,
+        *,
+        clear_schedule: Schedule | None,
+        schema: SchemaLike | None = None,
+    ) -> TableState:
+        """Create a table to which the model adds rows itself.
+
+        Args:
+            name: name of the state
+            fields: the names of the columns
+            clear_schedule: when to clear the table, or None to keep its rows until
+                the model removes them. With None, every recording holds the whole
+                table again. Use a Schedule for events, see :class:`TableState`.
+            schema: the types of the fields, see :class:`BaseState`
+        """
+        return self.create_state(
+            TableState,
+            name,
+            fields=fields,
+            clear_schedule=clear_schedule,
+            schema=schema,
         )
 
     def track_agents_numpy(
@@ -753,24 +907,22 @@ class DataRegistry:
         name: str,
         fields: str | list[str] | None = None,
         **removed: Any,
-    ) -> NumpyAgentDataSet:
+    ) -> NumpyAgentState:
         """Track agent attributes that the agent class declares as ``AgentColumn``.
 
         Args:
             agent_type: The agent class; its subclasses are included
-            name: Name of the dataset
+            name: Name of the state
             fields: Names of declared attributes; all of them if None
             removed: ``n`` and ``dtype`` are no longer accepted
 
         Returns:
-            The created NumpyAgentDataSet
+            The created NumpyAgentState
 
         Raises:
             TypeError: if ``n`` or ``dtype`` is passed: the dtype is declared
                 with the column, for example ``wealth = AgentColumn(int,
                 default=1)``, and tables grow as needed
-            ValueError: if the registry does not belong to a model, since the
-                columns are stored on the model
 
         """
         for keyword in removed:
@@ -786,13 +938,8 @@ class DataRegistry:
                 "for example `wealth = AgentColumn(int, default=1)`, and the "
                 "tables grow as needed"
             )
-        if self.model is None:
-            raise ValueError(
-                "track_agents_numpy() needs the registry of a model, since the "
-                "columns are stored on the model; use model.data_registry"
-            )
-        return self.create_dataset(
-            NumpyAgentDataSet,
+        return self.create_state(
+            NumpyAgentState,
             name,
             agent_type,
             fields=fields,
@@ -800,22 +947,23 @@ class DataRegistry:
         )
 
     def close(self):
-        """Close all datasets."""
-        for dataset in self.datasets.values():
-            dataset.close()
+        """Close all states."""
+        for state in self._states.values():
+            state.close()
+        self._scheduled_tables.clear()
 
-    def __getitem__(self, name: str) -> DataSet:
-        """Get a dataset by name."""
-        return self.datasets[name]
+    def __getitem__(self, name: str) -> State:
+        """Get a state by name."""
+        return self._states[name]
 
     def __contains__(self, name: str) -> bool:
-        """Check if a dataset exists."""
-        return name in self.datasets
+        """Check if a state exists."""
+        return name in self._states
 
-    def get(self, name: str, default=None) -> DataSet | None:
-        """Get a dataset by name."""
-        return self.datasets.get(name, default)
+    def get(self, name: str, default=None) -> State | None:
+        """Get a state by name."""
+        return self._states.get(name, default)
 
     def __iter__(self):
-        """Iterate over datasets."""
-        return iter(self.datasets.values())
+        """Iterate over states."""
+        return iter(self._states.values())

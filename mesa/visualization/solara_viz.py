@@ -205,18 +205,6 @@ def SolaraViz(
                 min=1,
                 max=100,
             )
-            if reactive_use_threads.value:
-                solara.Text("Increase play interval to avoid skipping plots")
-
-            def set_reactive_use_threads(value):
-                reactive_use_threads.set(value)
-
-            solara.Checkbox(
-                label="Use Threads",
-                value=reactive_use_threads,
-                on_value=set_reactive_use_threads,
-            )
-
             ModelController(
                 model,
                 renderer=renderer,
@@ -395,10 +383,11 @@ def SpaceRendererComponent(
 
         if renderer._structure_enabled:
             renderer.draw_structure()
-        if renderer.agent_portrayal is not None:
-            renderer.draw_agents()
+        # The same order as in SpaceRenderer.render()
         if renderer.property_layer_portrayal is not None:
             renderer.draw_property_layer()
+        if renderer.agent_portrayal is not None:
+            renderer.draw_agents()
 
         if renderer.post_process:
             renderer.post_process(renderer.canvas)
@@ -653,6 +642,7 @@ def ModelController(
     if model_parameters is None:
         model_parameters = {}
     model_parameters = solara.use_reactive(model_parameters)
+    use_threads = solara.use_reactive(use_threads)
     visualization_pause_event = solara.use_memo(threading.Event, [])
     # The Step button and the play loop step the same model from different threads
     step_lock = solara.use_memo(threading.Lock, [])
@@ -778,6 +768,16 @@ def ModelController(
     def do_play_pause():
         """Toggle play/pause."""
         playing.value = not playing.value
+
+    if use_threads.value:
+        solara.Text("Increase play interval to avoid skipping plots")
+
+    # Changing this during a play freezes the view or causes a render loop (#4704)
+    solara.Checkbox(
+        label="Use Threads",
+        value=use_threads,
+        disabled=playing.value and running.value,
+    )
 
     with solara.Row(justify="space-between"):
         solara.Button(label="Reset", color="primary", on_click=do_reset)

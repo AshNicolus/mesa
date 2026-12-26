@@ -12,7 +12,7 @@ from typing import Any, ClassVar
 import numpy as np
 import pandas as pd
 
-from mesa.utils import RNGLike, SeedLike
+from mesa.utils import RNGLike, SeedLike, normalize_integer
 
 # Reserved replication_id for a source/parent scenario: one that has not been
 # derived from spawn_replications (its rng is the original seed, not a
@@ -70,6 +70,8 @@ def _to_json_native(value: Any) -> Any:
     """Return a bit generator state with NumPy arrays and scalars as JSON-native types."""
     if isinstance(value, dict):
         return {key: _to_json_native(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_json_native(item) for item in value]
     if isinstance(value, np.ndarray):
         return value.tolist()
     if isinstance(value, np.generic):
@@ -142,8 +144,8 @@ class Scenario:
         self,
         *,
         rng: RNGLike | SeedLike | None = None,
-        scenario_id: int | None = None,
-        replication_id: int = PARENT_REPLICATION_ID,
+        scenario_id: int | np.integer | None = None,
+        replication_id: int | np.integer = PARENT_REPLICATION_ID,
         **kwargs,
     ):
         """Initialize a Scenario.
@@ -160,7 +162,15 @@ class Scenario:
                             defaults to PARENT_REPLICATION_ID (-1). It is advised to use spawn_replications() to create
                             replications for a given scenario, rather than handling this yourself.
             **kwargs: All other scenario parameters (override class-level defaults).
+
+        Raises:
+            TypeError: If scenario_id or replication_id is not an integer, or is a boolean.
         """
+        # NumPy integers, e.g. from np.arange, can't be written as JSON
+        if scenario_id is not None:
+            scenario_id = normalize_integer(scenario_id, "scenario_id")
+        replication_id = normalize_integer(replication_id, "replication_id")
+
         self._frozen = False
         self._replications_spawned = 0
         self.scenario_id = (
