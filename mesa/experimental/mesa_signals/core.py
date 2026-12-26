@@ -438,35 +438,22 @@ class ComputedState(_HasOwner):
             _EVALUATIONS.pop()
         return False
 
-    def refresh(self) -> None:
-        """Compute the value again if something that it depends on has changed.
+    def raise_known_error(self) -> None:
+        """Raise the error that the reader just got from this when it checked for changes.
 
-        After an error it is computed again in any case, so the error is raised again.
+        Computing the value again would double the work with every step of a chain.
         """
-        try:
-            reader = _EVALUATIONS[-1][0] if _EVALUATIONS else None
-            if reader is not None and reader.failed_read and not self.is_dirty:
-                parent, name = reader.failed_read[:2]
-                if parent is self.owner and name == self.name:
-                    # The reader just got this error when it checked for changes.
-                    # Computing the value again would double the work with every step
-                    # of a chain. The error isn't put in a local variable, as that
-                    # would make a cycle with its own traceback.
-                    try:
-                        raise reader.failed_read[2]
-                    finally:
-                        reader.failed_read = None
-            if (
-                self.has_failed
-                or self.explicit_dependency_changed
-                or not self.parents
-                or self._has_changed_reads()
-            ):
-                self.evaluate()
-        except Exception:
-            _record_failed_read(self.owner, self.name)
-            raise
-        self.is_dirty = False
+        reader = _EVALUATIONS[-1][0] if _EVALUATIONS else None
+        if reader is None or not reader.failed_read or self.is_dirty:
+            return
+        parent, name = reader.failed_read[:2]
+        if parent is self.owner and name == self.name:
+            # Not in a local variable, as the error would then make a cycle with its
+            # own traceback. It is only used once, the reader may solve the problem.
+            try:
+                raise reader.failed_read[2]
+            finally:
+                reader.failed_read = None
 
     def evaluate(self) -> Any:
         """Recompute the value by calling self.func, tracking dependencies as it runs.
@@ -657,7 +644,25 @@ def computed_property(
                 setattr(self, wrapper.key, state)
 
             if state.is_dirty or state.has_failed:
-                state.refresh()
+                # This isn't a method, as another call for each property in a chain
+                # makes Python reach its recursion limit earlier.
+                try:
+                    state.raise_known_error()
+                    # Check if an explicit dependency or a parent actually changed.
+                    # After an error it is computed again in any case, so the error is
+                    # raised again.
+                    if (
+                        state.has_failed
+                        or state.explicit_dependency_changed
+                        or not state.parents
+                        or state._has_changed_reads()
+                    ):
+                        state.evaluate()
+                except Exception:
+                    _record_failed_read(self, wrapper.name)
+                    raise
+
+                state.is_dirty = False
 
             if _EVALUATIONS:
                 _record_read(self, wrapper.name, state.value)
