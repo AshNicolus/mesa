@@ -2819,6 +2819,13 @@ class _Firm(HasEmitters):
         return self.budget / self.staff
 
     @computed_property
+    def offer(self):
+        try:
+            return self.pay
+        except ZeroDivisionError:
+            return 0
+
+    @computed_property
     def is_rich(self):
         return self.budget > 50
 
@@ -2875,8 +2882,139 @@ def test_computed_property_does_not_compute_what_it_no_longer_needs(copier):
     assert worker.wage == 50
 
 
+@pytest.mark.parametrize("copier", [lambda obj: obj, copy.deepcopy, _pickle_round_trip])
+def test_computed_property_handles_an_error(copier):
+    """It follows a value that can't be computed for a while."""
+    firm = _Firm()
+    for staff, offer in [(0, 0), (4, 25), (0, 0), (0, 0), (5, 20)]:
+        firm.staff = staff
+        assert firm.offer == offer
+        firm = copier(firm)
+
+
+@pytest.mark.parametrize("name", ["pay", "offer"])
+def test_observer_hears_about_changes_after_an_error(name):
+    """Also when nothing but the observer reads the computed property."""
+    firm = _Firm()
+    heard = []
+
+    def read(signal):
+        try:
+            heard.append(getattr(firm, name))
+        except ZeroDivisionError:
+            heard.append(0)
+
+    firm.observe(name, ObservableSignals.CHANGED, read)
+    assert getattr(firm, name) == 100
+    for staff in (0, 4, 0, 5):
+        firm.staff = staff
+    assert heard == [0, 25, 0, 20]
+
+
+def test_computed_property_reads_attributes_that_are_not_set_yet():
+    """It changes when they are set, and may set one itself."""
+
+    class Robot(HasEmitters):
+        target = Observable()
+        tasks = ObservableList()
+        plan = Observable()
+
+        @computed_property
+        def is_busy(self):
+            return getattr(self, "target", None) is not None or hasattr(self, "tasks")
+
+        @computed_property
+        def next_step(self):
+            if not hasattr(self, "plan"):
+                self.plan = "start"
+            return self.plan
+
+    robots = Robot(), Robot()
+    assert not any(robot.is_busy for robot in robots)
+    robots[0].target = (3, 4)
+    robots[1].tasks = ["clean"]
+    assert all(robot.is_busy for robot in robots)
+
+    assert robots[0].next_step == "start"
+    robots[0].plan = "go"
+    assert robots[0].next_step == "go"
+
+
+def test_computed_property_repairs_a_value_that_failed():
+    """The error from checking for changes isn't raised once the value is fine again."""
+
+    class Investor(HasEmitters):
+        invests = False
+
+        @computed_property
+        def pay(self):
+            if self.invests:
+                self.firm.staff = 2
+            return self.firm.pay
+
+    investor = Investor()
+    investor.firm = _Firm()
+    assert investor.pay == 100
+    investor.firm.staff = 0
+    investor.invests = True
+    assert investor.pay == 50
+
+
+def test_computed_property_reads_a_failed_value_again():
+    """The error from checking for changes is raised once, then the value is computed."""
+
+    class Farm(HasEmitters):
+        workers = Observable()
+        helpers = 0  # not an Observable, so changing it sends no signal
+
+        @computed_property
+        def share(self):
+            return 100 / (self.workers + self.helpers)
+
+    class Owner(HasEmitters):
+        @computed_property
+        def share(self):
+            try:
+                return self.farm.share
+            except ZeroDivisionError:
+                self.farm.helpers = 2
+                return self.farm.share
+
+    owner = Owner()
+    owner.farm = Farm()
+    owner.farm.workers = 4
+    assert owner.share == 25
+    owner.farm.workers = 0
+    assert owner.share == 50
+
+
+def test_handled_error_does_not_keep_an_object_alive():
+    """Python frees it right away, also without its garbage collector."""
+
+    class Worker(HasEmitters):
+        @computed_property
+        def offer(self):
+            try:
+                return self.firm().pay
+            except ZeroDivisionError:
+                return 0
+
+    firm = _Firm()
+    worker = Worker()
+    worker.firm = weakref.ref(firm)
+    assert worker.offer == 100
+    gc.disable()
+    try:
+        firm.staff = 0
+        assert worker.offer == 0
+        del firm
+        assert worker.firm() is None
+    finally:
+        gc.enable()
+
+
 def test_computed_property_chain_computes_a_failing_value_once():
-    """Computing it again at each step would double the work with every step."""
+    """Each step may handle the error, but the value isn't computed again for it."""
     calculated = []
 
     class Firm(HasEmitters):
@@ -2901,12 +3039,12 @@ def test_computed_property_chain_computes_a_failing_value_once():
     firms[0].staff = 0
     with pytest.raises(ZeroDivisionError):
         _ = firms[-1].price
-    assert calculated == firms[:1]
+    assert calculated == firms
 
     calculated.clear()
     firms[0].staff = 2
     assert firms[-1].price == 4.5
-    assert calculated == firms
+    assert calculated == firms[::-1]  # after an error, the last one starts
 
 
 def test_computed_property_only_depends_on_what_it_reads():

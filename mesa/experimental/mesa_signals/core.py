@@ -66,6 +66,11 @@ _hashable_signal = namedtuple("_HashableSignal", "instance name")
 
 _NO_FALLBACK = object()  # sentinel: no fallback value was given
 
+
+class _Failed:
+    """Recorded for a read that raised an error, in place of the value."""
+
+
 # The computations being evaluated, innermost last. Each entry is the computed
 # state, the observables it has read so far, and whether reads are recorded.
 # peek() adds an entry without a computed state, so reads made through it are not
@@ -84,6 +89,16 @@ def _record_read(instance: HasEmitters, name: str, value: Any) -> None:
         if recording:
             computed._record_access(instance, name, value)
             reads.add(_hashable_signal(instance, name))
+
+
+def _record_failed_read(instance: HasEmitters, name: str) -> None:
+    """Record that reading ``instance.name`` raised an error.
+
+    The computation may handle the error, so it depends on this as well. It got no
+    value, so it may still write to it.
+    """
+    if _EVALUATIONS and _EVALUATIONS[-1][2]:
+        _EVALUATIONS[-1][0]._record_access(instance, name, _Failed)
 
 
 def _find_dependent_computation(
@@ -134,7 +149,11 @@ class BaseObservable:
         if instance is None:
             return self
 
-        value = self._get_value(instance)
+        try:
+            value = self._get_value(instance)
+        except Exception:
+            _record_failed_read(instance, self.public_name)
+            raise
 
         if _EVALUATIONS and _EVALUATIONS[-1][2]:
             # Record None for mutable sequences to prevent memory leaks and
@@ -300,7 +319,9 @@ class ComputedState(_HasOwner):
         "__weakref__",
         "dependencies",
         "explicit_dependency_changed",
+        "failed_read",
         "func",
+        "has_failed",
         "is_dirty",
         "name",
         "parents",
@@ -328,6 +349,9 @@ class ComputedState(_HasOwner):
         self.func = func
         self.value = None
         self.is_dirty = True
+        self.has_failed = False
+        # The owner, name and error of the read that failed while checking for changes
+        self.failed_read: tuple[HasEmitters, str, Exception] | None = None
         self.explicit_dependency_changed = False
         self.parents: weakref.WeakKeyDictionary[HasEmitters, dict[str, Any]] = (
             weakref.WeakKeyDictionary()
@@ -397,59 +421,99 @@ class ComputedState(_HasOwner):
         try:
             for ref, name in self.reads:
                 parent = ref()
-                if parent is not None and _has_changed(
-                    self.parents[parent][name], getattr(parent, name)
-                ):
+                if parent is None:
+                    continue
+                old_value = self.parents[parent][name]
+                # Only func knows if it handles an error, so then it has to run
+                if old_value is _Failed:
+                    return True
+                try:
+                    value = getattr(parent, name)
+                except Exception as error:
+                    self.failed_read = parent, name, error
+                    return True
+                if _has_changed(old_value, value):
                     return True
         finally:
             _EVALUATIONS.pop()
         return False
+
+    def refresh(self) -> None:
+        """Compute the value again if something that it depends on has changed.
+
+        After an error it is computed again in any case, so the error is raised again.
+        """
+        try:
+            reader = _EVALUATIONS[-1][0] if _EVALUATIONS else None
+            if reader is not None and reader.failed_read and not self.is_dirty:
+                parent, name = reader.failed_read[:2]
+                if parent is self.owner and name == self.name:
+                    # The reader just got this error when it checked for changes.
+                    # Computing the value again would double the work with every step
+                    # of a chain. The error isn't put in a local variable, as that
+                    # would make a cycle with its own traceback.
+                    try:
+                        raise reader.failed_read[2]
+                    finally:
+                        reader.failed_read = None
+            if (
+                self.has_failed
+                or self.explicit_dependency_changed
+                or not self.parents
+                or self._has_changed_reads()
+            ):
+                self.evaluate()
+        except Exception:
+            _record_failed_read(self.owner, self.name)
+            raise
+        self.is_dirty = False
 
     def evaluate(self) -> Any:
         """Recompute the value by calling self.func, tracking dependencies as it runs.
 
         Any Observable read during the call is recorded as a dependency, and
         subscriptions are updated so this state is marked dirty again when
-        one of them changes. On success, value is updated and is_dirty is
-        cleared.
+        one of them changes. This is also done after an error, as that may be
+        gone after such a change.
 
         Raises:
             Exception: Any exception raised by self.func propagates
-                unchanged. parents is restored to its prior state and
-                is_dirty is left set, so the caller may retry later.
+                unchanged. value stays as it was, and has_failed is set.
 
         Returns:
             The newly computed value.
         """
-        old_parents, old_reads = self.parents, self.reads
+        old_parents = self.parents
         self.parents, self.reads = weakref.WeakKeyDictionary(), []
 
         # This evaluation only checks writes against its own reads, so a rate
         # function reading the ContinuousState it drives, while an outer
         # computation is being evaluated, is not mistaken for a cycle.
         _EVALUATIONS.append((self, set(), True))
+        self.has_failed = True
         try:
             self.value = self.func(self.owner)
-        except Exception:
-            self.parents, self.reads = old_parents, old_reads
-            raise
+            self.has_failed = False
         finally:
             _, reads, _ = _EVALUATIONS.pop()
             # The outer computation depends on what this one read.
             if _EVALUATIONS and _EVALUATIONS[-1][2]:
                 _EVALUATIONS[-1][1].update(reads)
 
-        # Diffing engine: subscribe/unsubscribe as dependencies come and go.
-        old_deps = {(p, attr) for p, attrs in old_parents.items() for attr in attrs}
-        new_deps = {(p, attr) for p, attrs in self.parents.items() for attr in attrs}
+            # Diffing engine: subscribe/unsubscribe as dependencies come and go.
+            old_deps = {(p, attr) for p, attrs in old_parents.items() for attr in attrs}
+            new_deps = {
+                (p, attr) for p, attrs in self.parents.items() for attr in attrs
+            }
 
-        for p, attr in old_deps - new_deps:
-            p.unobserve(attr, ALL, self._set_dirty)
-        for p, attr in new_deps - old_deps:
-            p.observe(attr, ALL, self._set_dirty)
+            for p, attr in old_deps - new_deps:
+                p.unobserve(attr, ALL, self._set_dirty)
+            for p, attr in new_deps - old_deps:
+                p.observe(attr, ALL, self._set_dirty)
 
-        self.is_dirty = False
-        self.explicit_dependency_changed = False
+            self.failed_read = None
+            self.is_dirty = False
+            self.explicit_dependency_changed = False
         return self.value
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ComputedState:
@@ -462,6 +526,8 @@ class ComputedState(_HasOwner):
         copied.func = self.func
         copied.value = copy.deepcopy(self.value, memo)
         copied.is_dirty = self.is_dirty
+        copied.has_failed = self.has_failed
+        copied.failed_read = None
         copied.explicit_dependency_changed = self.explicit_dependency_changed
         copied.dependencies = copy.deepcopy(self.dependencies, memo)
         copied.parents = weakref.WeakKeyDictionary(
@@ -485,6 +551,7 @@ class ComputedState(_HasOwner):
             "_from_computed_property": is_computed_prop,
             "value": self.value,
             "is_dirty": self.is_dirty,
+            "has_failed": self.has_failed,
             "explicit_dependency_changed": self.explicit_dependency_changed,
             "dependencies": self.dependencies,
             "parents": list(self.parents.items()),
@@ -502,6 +569,8 @@ class ComputedState(_HasOwner):
             self.func = state["func"]
         self.value = state["value"]
         self.is_dirty = state["is_dirty"]
+        self.has_failed = state["has_failed"]
+        self.failed_read = None
         self.explicit_dependency_changed = state["explicit_dependency_changed"]
         self.dependencies = state["dependencies"]
         self.parents = weakref.WeakKeyDictionary(state["parents"])
@@ -560,9 +629,9 @@ def computed_property(
     A computed property must not assign to an Observable it depends on; doing
     so raises ValueError (cyclical dependency).
 
-    Only the computation's own reads count as dependencies. A value read through
-    ``peek()``, and anything an observer reads while the computation sends a
-    signal, does not.
+    Only the computation's own reads count as dependencies, also those that raise
+    an error, so it can handle errors. A value read through ``peek()``, and anything
+    an observer reads while the computation sends a signal, does not.
 
     Args:
         func: The function to be decorated.
@@ -587,16 +656,8 @@ def computed_property(
                 )
                 setattr(self, wrapper.key, state)
 
-            if state.is_dirty:
-                # Check if an explicit dependency or a parent actually changed
-                if (
-                    state.explicit_dependency_changed
-                    or not state.parents
-                    or state._has_changed_reads()
-                ):
-                    state.evaluate()
-
-                state.is_dirty = False
+            if state.is_dirty or state.has_failed:
+                state.refresh()
 
             if _EVALUATIONS:
                 _record_read(self, wrapper.name, state.value)
