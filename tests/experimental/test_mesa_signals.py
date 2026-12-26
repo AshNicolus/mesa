@@ -266,6 +266,40 @@ def test_observe_all_on_an_object_with_emitters():
     other.assert_not_called()
 
 
+@pytest.mark.parametrize("subscribers", [{}, 100])
+def test_subscribers_can_not_be_set(subscribers):
+    """A model that counts its subscribers needs another name, or nothing is recorded."""
+    model = Model()
+    handler = Mock()
+    model.observe("time", ObservableSignals.CHANGED, handler)
+
+    with pytest.raises(AttributeError, match="Use another name"):
+        model.subscribers = subscribers
+
+    model.run_for(2)
+    assert handler.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"), [(Observable, {}), (Observable, 100), (ObservableList, [1])]
+)
+def test_model_with_an_observable_called_subscribers(kind, value):
+    """An Observable is stored as ``_<name>``, which Mesa must not use itself."""
+
+    class StreamingService(Model):
+        subscribers = kind()
+
+    model = StreamingService()
+    handler = Mock()
+    model.observe("time", ObservableSignals.CHANGED, handler)
+
+    model.subscribers = value
+    model.run_for(2)
+
+    assert handler.call_count == 2
+    assert model.subscribers == value
+
+
 def test_ObservableList():
     """Test ObservableList."""
 
@@ -3301,3 +3335,574 @@ def test_suppressed_object_sends_no_signal_for_its_computed_property():
 
     handler.assert_not_called()
     assert office.revenue == 100
+
+
+def test_computed_property_signals_keep_order_when_handler_changes_dependency():
+    """Older computed CHANGED signals still arrive before newer ones triggered in a handler."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        _ = person.left
+        person.rent = 10
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 90), (100, 90)]
+
+
+def test_computed_property_signals_keep_order_across_computed_handler():
+    """An upstream computed handler mutating another dependency keeps downstream order."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_tax(signal):
+        _ = person.left
+        person.rent = 10
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("tax", ObservableSignals.CHANGED, on_tax)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 90), (100, 90)]
+
+
+def test_computed_property_signals_keep_order_with_batch_in_handler():
+    """A handler opening a batch during notification flushes older computed signals first."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        _ = person.left
+        with person.batch():
+            person.rent = 10
+            person.rent = 20
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 80), (100, 80)]
+
+
+def test_computed_property_handler_exception_clears_queued_signals():
+    """An exception in a handler still keeps prior order and clears unsent signals."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen_left = []
+    seen_tax = []
+
+    def on_income(signal):
+        _ = person.left
+        person.rent = 10
+        raise RuntimeError("handler failed")
+
+    def on_left(signal):
+        seen_left.append((signal.additional_kwargs["old"], person.left))
+
+    def on_tax(signal):
+        seen_tax.append((signal.additional_kwargs["old"], person.tax))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+    person.observe("tax", ObservableSignals.CHANGED, on_tax)
+
+    with pytest.raises(RuntimeError, match="handler failed"):
+        person.income = 200
+
+    assert seen_left == [(50, 90), (100, 90)]
+    assert seen_tax == []
+    assert not person._unsent
+
+    person.unobserve("income", ObservableSignals.CHANGED, on_income)
+    assert person.tax == 100
+    person.income = 300
+
+    assert seen_tax == [(100, 150)]
+
+
+def test_computed_property_caught_nested_exception_keeps_outer_signal():
+    """Discarding a failed nested signal preserves the outer queued signal."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_rent(signal):
+        if person.rent == 10:
+            raise RuntimeError("rent failed")
+
+    def on_income(signal):
+        _ = person.left
+        with pytest.raises(RuntimeError, match="rent failed"):
+            person.rent = 10
+        _ = person.left
+        person.rent = 20
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("rent", ObservableSignals.CHANGED, on_rent)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 80), (90, 80)]
+    assert not person._unsent
+
+
+def test_cross_object_computed_exception_during_batch_clears_queued_signals():
+    """A raising cross-object computed handler during batch() clears unsent signals."""
+    person = _Taxpayer()
+
+    class Office(HasEmitters):
+        cost = Observable()
+
+        def __init__(self):
+            super().__init__()
+            self.cost = 0
+
+        @computed_property
+        def revenue(self):
+            return person.tax
+
+        @computed_property
+        def net(self):
+            return self.revenue - self.cost
+
+        @computed_property
+        def bonus(self):
+            return person.tax * 0.1
+
+    office = Office()
+    assert (office.revenue, office.net, office.bonus) == (50, 50, 5)
+    seen_net = []
+
+    def on_revenue(signal):
+        _ = office.net
+        office.cost = 10
+        raise RuntimeError("office failed")
+
+    def on_net(signal):
+        seen_net.append((signal.additional_kwargs["old"], office.net))
+
+    office.observe("revenue", ObservableSignals.CHANGED, on_revenue)
+    office.observe("net", ObservableSignals.CHANGED, on_net)
+    on_bonus = Mock()
+    office.observe("bonus", ObservableSignals.CHANGED, on_bonus)
+
+    with pytest.raises(RuntimeError, match="office failed"), person.batch():
+        person.income = 200
+
+    assert seen_net == [(50, 90), (100, 90)]
+    assert not office._unsent
+
+
+def test_computed_property_signals_keep_order_across_nested_changes():
+    """Multiple nested dependency changes deliver computed signals in order."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        _ = person.left
+        person.rent = 10
+
+    def on_rent(signal):
+        if person.rent == 10:
+            _ = person.left
+            person.rent = 20
+
+    def on_left(signal):
+        seen.append((signal.additional_kwargs["old"], person.left))
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("rent", ObservableSignals.CHANGED, on_rent)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 80), (100, 80), (90, 80)]
+    assert not person._unsent
+
+
+def test_computed_property_signals_keep_order_during_flush_mutation():
+    """Mutating a dependency inside a computed handler keeps remaining signals FIFO."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        _ = person.left
+        person.rent = 10
+
+    def on_left(signal):
+        old = signal.additional_kwargs["old"]
+        seen.append((old, person.left))
+        if old == 50:
+            person.rent = 20
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [(50, 90), (100, 80), (90, 80)]
+    assert not person._unsent
+
+
+def test_computed_property_signals_keep_order_when_batch_handler_mutates_dependency():
+    """A batch in a handler queues its signals before draining waiting ones."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_income(signal):
+        if person.rent == 0:
+            _ = person.left
+            with person.batch():
+                person.rent = 10
+                _ = person.left
+
+    def on_left(signal):
+        seen.append(signal.additional_kwargs["old"])
+        if person.rent == 10:
+            person.rent = 20
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [50, 100, 90]
+    assert not person._unsent
+
+
+def test_computed_property_caught_batch_exception_keeps_outer_signal():
+    """An exception while flushing a handler's batch does not drop outer queued signals."""
+    person = _Taxpayer()
+    assert person.left == 50
+    seen = []
+
+    def on_rent(signal):
+        raise RuntimeError("rent failed")
+
+    def on_income(signal):
+        _ = person.left
+        with pytest.raises(RuntimeError, match="rent failed"), person.batch():
+            person.rent = 10
+
+    def on_left(signal):
+        seen.append(signal.additional_kwargs["old"])
+
+    person.observe("income", ObservableSignals.CHANGED, on_income)
+    person.observe("rent", ObservableSignals.CHANGED, on_rent)
+    person.observe("left", ObservableSignals.CHANGED, on_left)
+
+    person.income = 200
+
+    assert seen == [50]
+    assert not person._unsent
+
+
+def test_net_zero_batch_leaves_no_empty_unsent_entries():
+    """A batch whose changes cancel out does not leave empty keys in _unsent."""
+    person = _Taxpayer()
+    seen = []
+
+    def on_change(signal):
+        seen.append(signal.name)
+
+    person.observe("income", ObservableSignals.CHANGED, on_change)
+
+    with person.batch():
+        person.income = 200
+        person.income = 100
+
+    assert seen == []
+    assert not person._unsent
+
+    class Bag(HasEmitters):
+        items = ObservableList()
+
+        def __init__(self):
+            super().__init__()
+            self.items = [1, 2]
+
+    bag = Bag()
+    list_seen = []
+
+    def on_list_change(signal):
+        list_seen.append(signal)
+
+    bag.observe("items", ALL, on_list_change)
+
+    with bag.batch():
+        bag.items.append(3)
+        bag.items.pop()
+
+    assert list_seen == []
+    assert not bag._unsent
+
+
+class _Employee(HasEmitters):
+    """Base class with a computed property that _Manager extends with super()."""
+
+    hours = Observable()
+
+    @computed_property
+    def income(self):
+        return self.hours * 10
+
+    def __init__(self):
+        super().__init__()
+        self.hours = 0
+
+
+class _Manager(_Employee):
+    """Defined here so pickle can find it."""
+
+    bonus = Observable()
+
+    @computed_property
+    def income(self):
+        if self.hours == 0:
+            return self.bonus
+        return super().income + self.bonus
+
+    def __init__(self):
+        super().__init__()
+        self.bonus = 5
+
+
+@pytest.mark.parametrize(
+    "copier",
+    [lambda x: x, copy.deepcopy, lambda x: pickle.loads(pickle.dumps(x))],  # noqa: S301
+    ids=["original", "deepcopy", "pickle"],
+)
+def test_computed_property_extends_its_parent_with_super(copier):
+    """A computed property can use the one it overrides, and depends on what that reads."""
+    manager = _Manager()
+    assert manager.income == 5
+    manager = copier(manager)
+
+    seen = []
+
+    def on_income(signal):
+        seen.append(signal.additional_kwargs["old"])
+
+    manager.observe("income", ObservableSignals.CHANGED, on_income)
+    manager.hours = 8
+    assert manager.income == 85
+    manager.hours = 9
+    assert manager.income == 95
+    manager.bonus = 7
+    assert manager.income == 97
+    assert seen == [5, 85, 95]
+
+    employee = _Employee()
+    employee.hours = 3
+    assert employee.income == 30
+
+
+def test_overridden_computed_property_keeps_explicit_dependencies():
+    """super() also brings the explicit dependencies of the overridden property."""
+
+    class Crowd(HasEmitters):
+        moved = Observable(fallback_value=0)
+        size = 1  # not observable, so it needs an explicit dependency
+
+        @computed_property(dependencies=[("moved", ObservableSignals.CHANGED)])
+        def pressure(self):
+            return self.size
+
+    class Panic(Crowd):
+        @computed_property
+        def pressure(self):
+            return super().pressure * 2
+
+    panic = Panic()
+    assert panic.pressure == 2
+    panic.size = 4
+    panic.moved += 1
+    assert panic.pressure == 8
+
+
+def test_computed_properties_made_by_a_function_keep_their_own_value():
+    """The name of the attribute counts, not the name of the decorated function."""
+
+    def value_of(good, price):
+        @computed_property
+        def value(self):
+            return getattr(self, good) * price
+
+        return value
+
+    class Trader(HasEmitters):
+        sugar = Observable(fallback_value=10)
+        spice = Observable(fallback_value=10)
+        sugar_value = value_of("sugar", price=1)
+        spice_value = value_of("spice", price=5)
+
+    trader = Trader()
+    assert (trader.sugar_value, trader.spice_value) == (10, 50)
+
+    seen = []
+
+    def on_change(signal):
+        seen.append(signal.name)
+
+    trader.observe("spice_value", ObservableSignals.CHANGED, on_change)
+    trader.spice = 20
+    assert (trader.sugar_value, trader.spice_value) == (10, 100)
+    assert seen == ["spice_value"]
+
+
+def test_replaced_computed_property_drops_explicit_dependencies():
+    """Without super(), the dependencies of the replaced property don't count."""
+
+    class Household(HasEmitters):
+        price = Observable(fallback_value=1)
+        income = 50
+
+        @computed_property(dependencies=[("price", ObservableSignals.CHANGED)])
+        def budget(self):
+            return self.income / self.price
+
+    class Subsidized(Household):
+        @computed_property
+        def budget(self):
+            return 100
+
+    class Fixed(Subsidized):
+        price = 1  # not an Observable, so nothing can depend on its signals
+
+    home = Subsidized()
+    handler = Mock()
+    home.observe("budget", ObservableSignals.CHANGED, handler)
+    assert home.budget == 100
+    home.price = 2
+    handler.assert_not_called()
+    assert Fixed().budget == 100
+
+
+def test_computed_property_reads_another_one_with_super():
+    """The explicit dependencies count for the property that reads it with super()."""
+
+    class Crowd(HasEmitters):
+        moved = Observable(fallback_value=0)
+        size = 1
+
+        @computed_property(dependencies=[("moved", ObservableSignals.CHANGED)])
+        def pressure(self):
+            return self.size
+
+    class Panic(Crowd):
+        @computed_property
+        def pressure(self):
+            return super().pressure * 2
+
+        @computed_property
+        def calm_pressure(self):
+            return super().pressure
+
+    panic = Panic()
+    assert (panic.pressure, panic.calm_pressure) == (2, 1)
+    panic.size = 4
+    panic.moved += 1
+    assert (panic.pressure, panic.calm_pressure) == (8, 4)
+
+
+def test_second_name_of_computed_property_keeps_the_first():
+    """A property with two names sends its signals under the first one."""
+
+    class Farm(HasEmitters):
+        grain = Observable(fallback_value=1)
+
+        @computed_property
+        def wealth(self):
+            return self.grain * 10
+
+        gold = wealth
+
+        @computed_property
+        def tax(self):
+            return self.wealth / 5
+
+    class Bank(Farm):
+        reserves = Farm.wealth
+
+    farm = Farm()
+    handler = Mock()
+    farm.observe("wealth", ObservableSignals.CHANGED, handler)
+    assert (farm.wealth, farm.gold, farm.tax) == (10, 10, 2)
+    farm.grain = 2
+    assert (farm.wealth, farm.gold, farm.tax) == (20, 20, 4)
+    handler.assert_called_once()
+    assert Bank().reserves == 10
+
+
+def test_another_class_uses_a_computed_property_under_another_name():
+    """The class that defined it keeps its name, and so the signals of that name."""
+
+    class Person(HasEmitters):
+        hours = Observable(fallback_value=1)
+
+        @computed_property
+        def income(self):
+            return self.hours * 10
+
+    class Shop(HasEmitters):
+        hours = Observable(fallback_value=2)
+        revenue = Person.income
+
+    person, shop = Person(), Shop()
+    handler = Mock()
+    person.observe("income", ObservableSignals.CHANGED, handler)
+    assert (person.income, shop.revenue) == (10, 20)
+    person.hours = shop.hours = 3
+    handler.assert_called_once()
+    assert (person.income, shop.revenue) == (30, 30)
+
+
+class _Owner(_Employee):
+    """An ordinary property extends a computed one; defined here so pickle can find it."""
+
+    @property
+    def income(self):
+        return super().income + 5
+
+    @computed_property
+    def tax(self):
+        return self.income / 5
+
+
+@pytest.mark.parametrize(
+    "copier",
+    [lambda x: x, copy.deepcopy, lambda x: pickle.loads(pickle.dumps(x))],  # noqa: S301
+    ids=["original", "deepcopy", "pickle"],
+)
+def test_ordinary_property_extends_computed_property(copier):
+    """An ordinary property can use super() too, and others can depend on it."""
+    owner = _Owner()
+    assert (owner.income, owner.tax) == (5, 1)
+    owner = copier(owner)
+    owner.hours = 2
+    assert (owner.income, owner.tax) == (25, 5)
