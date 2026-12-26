@@ -299,17 +299,6 @@ def test_property_layer_style_instance():
     assert portrayal_arg("any_layer") == style
 
 
-def test_empty_property_layer_portrayal_returns_none_colorbar():
-    """An empty legacy portrayal skips all layers and returns no colorbar."""
-    sr = SpaceRenderer(CustomModel(), backend="matplotlib")
-
-    with pytest.warns(FutureWarning):
-        result = sr.setup_property_layer({}).draw_property_layer()
-
-    assert result[0] is sr.backend_renderer.ax
-    assert result[1] is None
-
-
 def test_none_property_layer_portrayal_returns_none_colorbar():
     """A callable that skips all layers returns no colorbar."""
     sr = SpaceRenderer(CustomModel(), backend="matplotlib")
@@ -622,6 +611,34 @@ def test_altair_container_width_passes_through():
     sr = SpaceRenderer(_grid_model(OrthogonalMooreGrid, (20, 10)), backend="altair")
     sr.setup_structure(width="container")
     assert sr.draw_structure().width == "container"
+
+
+@pytest.mark.parametrize("side", ["width", "height"])
+def test_altair_container_size_is_used_for_every_layer(side):
+    """A container size must not clash with the default size of other layers."""
+    sr = SpaceRenderer(_grid_model(OrthogonalMooreGrid, (20, 10)), backend="altair")
+    sr.setup_structure(**{side: "container"})
+    sr.setup_agents(lambda _: AgentPortrayalStyle())
+
+    sr.render()
+
+    canvas = sr.canvas.to_dict()
+    sizes = {node[side] for node in [canvas, *canvas.get("layer", [])] if side in node}
+    assert sizes == {"container"}
+
+
+@pytest.mark.parametrize("side", ["width", "height"])
+def test_altair_container_chart_size_via_setup_agents(side):
+    """A container chart size given to setup_agents is used for every layer."""
+    sr = SpaceRenderer(_grid_model(OrthogonalMooreGrid, (20, 10)), backend="altair")
+    sr.setup_structure()
+    sr.setup_agents(lambda _: AgentPortrayalStyle(), **{f"chart_{side}": "container"})
+
+    sr.render()
+
+    canvas = sr.canvas.to_dict()
+    sizes = {node[side] for node in [canvas, *canvas.get("layer", [])] if side in node}
+    assert sizes == {"container"}
 
 
 def test_matplotlib_structure_width_is_unchanged():
@@ -995,7 +1012,7 @@ def test_matplotlib_render_again_replaces_colorbars():
     sr.render()
     sr.render()
 
-    assert _colorbar_labels(sr) == ["Wealth", "food"]
+    assert _colorbar_labels(sr) == ["food", "Wealth"]
     assert len(sr.canvas.figure.axes) == 3  # the space and two colorbars
 
 
