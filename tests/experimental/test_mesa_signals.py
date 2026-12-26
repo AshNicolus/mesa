@@ -2988,6 +2988,55 @@ def test_computed_property_reads_a_failed_value_again():
     assert owner.share == 50
 
 
+def test_computed_property_raises_the_error_of_what_it_reads():
+    """Not the error of what it read before, if it doesn't read that anymore."""
+
+    class Worker(HasEmitters):
+        firm = None  # not an Observable
+
+        @computed_property
+        def pay(self):
+            return self.firm.pay
+
+    worker = Worker()
+    worker.firm = _Firm()
+    assert worker.pay == 100
+    worker.firm.staff = 0
+
+    other = _Firm()
+    other.budget = None
+    with pytest.raises(TypeError):
+        _ = other.pay
+    # Keep the first firm, so that Mesa checks it first
+    first, worker.firm = worker.firm, other
+    with pytest.raises(TypeError):
+        _ = worker.pay
+    with pytest.raises(ZeroDivisionError):
+        _ = first.pay
+
+
+def test_computed_property_after_an_object_is_gone():
+    """What it read from that object can't change anymore, so only the rest is checked."""
+
+    class Worker(HasEmitters):
+        hours = Observable()
+
+        @computed_property
+        def wage(self):
+            firm = self.firm()
+            return (firm.pay if firm else 0) + self.hours
+
+    firm = _Firm()
+    worker = Worker()
+    worker.firm = weakref.ref(firm)
+    worker.hours = 8
+    assert worker.wage == 108
+    del firm
+    gc.collect()
+    worker.hours = 7
+    assert worker.wage == 7
+
+
 def test_handled_error_does_not_keep_an_object_alive():
     """Python frees it right away, also without its garbage collector."""
 
