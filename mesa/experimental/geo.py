@@ -132,11 +132,11 @@ class RegionSpace(DiscreteSpace[RegionCell]):
         self._tree = shapely.STRtree(self.geometries)
 
         inside = shapely.get_coordinates(shapely.point_on_surface(self.geometries))
-        for geometry, position in zip(self.geometries, inside, strict=True):
+        for i, position in enumerate(inside):
             cell = self.cell_klass(
-                None, position=position, capacity=self.capacity, random=self.random
+                i, position=position, capacity=self.capacity, random=self.random
             )
-            cell.geometry = geometry
+            cell.geometry = self.geometries[i]
             self._register_cell(cell)
         self._connect_cells()
 

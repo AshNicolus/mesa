@@ -322,6 +322,6 @@ def test_road_graph():
     assert route == pytest.approx(10)
 
     roads = Network(graph, layout={n: n for n in graph}, random=random.Random(1))
-    assert roads.find_nearest_cell((9, 1)).node_id == (10, 0)
+    assert roads.find_nearest_cell((9, 1)).coordinate == (10, 0)
     with pytest.raises(ValueError, match="no roads"):
         road_graph([])

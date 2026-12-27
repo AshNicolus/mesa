@@ -103,8 +103,7 @@ class GeoSir(Model):
 
 if __name__ == "__main__":
     model = GeoSir(*sys.argv[1:])
-    for _ in range(20):
-        model.step()
+    model.run_for(20)
     print(model.datacollector.get_model_vars_dataframe().iloc[::5])
     worst = max(model.neighborhoods, key=lambda cell: cell.infected)
     print(f"Most infected: neighborhood {worst.coordinate}, {worst.infected} people")

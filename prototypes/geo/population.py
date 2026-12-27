@@ -84,5 +84,5 @@ if __name__ == "__main__":
         [[len(model.grid[x, y].agents) for x in range(109)] for y in range(109)]
     )
     print(f"{len(model.agents)} people, at most {counts.max()} in a cell")
-    model.step()
+    model.run_for(1)
     print("In the lake after a step:", sum(len(cell.agents) for cell in model.lakes))

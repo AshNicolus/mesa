@@ -42,7 +42,9 @@ class Walker(Agent):
         while (goal := roads.all_cells.select_random_cell()) is here:
             pass
         self.goal = goal
-        path = nx.shortest_path(roads.G, here.node_id, goal.node_id, weight="length")
+        path = nx.shortest_path(
+            roads.G, here.coordinate, goal.coordinate, weight="length"
+        )
         points = [path[0]]
         for a, b in pairwise(path):
             line = roads.G.edges[a, b]["line"].coords[:]
@@ -85,7 +87,6 @@ class Campus(Model):
 
 if __name__ == "__main__":
     model = Campus(*sys.argv[1:])
-    for _ in range(100):
-        model.step()
+    model.run_for(100)
     print(f"{len(model.roads.G)} junctions, {model.roads.G.number_of_edges()} paths")
     print("Arrivals per person:", np.mean([a.arrivals for a in model.agents]))
