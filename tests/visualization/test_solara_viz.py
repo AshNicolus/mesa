@@ -768,17 +768,8 @@ class DummyModel(mesa.Model):
         super().__init__()
 
 
-def test_solara_viz_rejects_class_instead_of_instance():
-    """Verify TypeError properly raised when passing a Model class."""
-    with pytest.raises(TypeError, match="initialized model instance") as exc_info:
-        solara.render(
-            SolaraViz(DummyModel, components=[], model_params={}), handle_error=False
-        )
-    assert (
-        "Did you mean: SolaraViz(DummyModel(), ...) instead of SolaraViz(DummyModel, ...)?"
-        in str(exc_info.value)
-    )
-
+def test_solara_viz_rejects_reactive_class():
+    """Verify TypeError properly raised for a reactive that holds a Model class."""
     reactive_model = solara.reactive(DummyModel)
     with pytest.raises(TypeError, match="initialized model instance") as exc_info:
         solara.render(
@@ -789,6 +780,73 @@ def test_solara_viz_rejects_class_instead_of_instance():
         "Did you mean: SolaraViz(DummyModel(), ...) instead of SolaraViz(DummyModel, ...)?"
         in str(exc_info.value)
     )
+
+
+@pytest.mark.parametrize("from_class", [True, False])
+def test_solara_viz_creates_each_model_from_the_controls(from_class):
+    """A class or function gets the values of the controls, at the start and on Reset."""
+    models = []
+
+    class CrowdModel(mesa.Model):
+        def __init__(self, n=10, size=4, rng=None):
+            super().__init__(rng=rng)
+            self.grid = OrthogonalMooreGrid((size, size), random=self.random)
+            for _ in range(n):
+                CellAgent(self).cell = self.grid[(0, 0)]
+            models.append(self)
+
+    def crowd(half, size):
+        return CrowdModel(n=2 * half, size=size)
+
+    def create_renderer(model):
+        return SpaceRenderer(model, backend="altair").setup_agents(
+            lambda _a: AgentPortrayalStyle()
+        )
+
+    name, share = ("n", 1) if from_class else ("half", 2)
+    page = SolaraViz(
+        CrowdModel if from_class else crowd,
+        create_renderer,
+        model_params={name: Slider(name, 30, 1, 50), "size": 5},
+    )
+    _, rc1 = solara.render(solara.AppLayout(children=[page]), handle_error=False)
+    _, rc2 = solara.render(solara.AppLayout(children=[page]), handle_error=False)
+    try:
+        # Both sessions start with the values of the controls, each with its own model
+        first, second = models
+        assert [len(m.agents) for m in models] == [30 * share] * 2
+        _button(rc1, "Step").click()
+        assert (first.time, second.time) == (1.0, 0.0)
+
+        slider = next(w.widget for w in rc1.find(vw.Slider) if w.widget.label == name)
+        slider.v_model = 20
+        _button(rc1, "Reset").click()
+        _button(rc2, "Reset").click()
+        assert [len(m.agents) for m in models[2:]] == [20 * share, 30 * share]
+        assert all(m.grid.dimensions == (5, 5) for m in models)
+    finally:
+        rc1.close()
+        rc2.close()
+
+
+def test_solara_viz_reset_keeps_values_set_in_the_function():
+    """Without controls, Reset creates the same model as the first one."""
+    sizes = []
+
+    def create_model():
+        model = mesa.Model()
+        mesa.Agent.create_agents(model, 50)
+        sizes.append(len(model.agents))
+        return model
+
+    _, rc = solara.render(
+        solara.AppLayout(children=[SolaraViz(create_model)]), handle_error=False
+    )
+    try:
+        _button(rc, "Reset").click()
+        assert sizes == [50, 50]
+    finally:
+        rc.close()
 
 
 def test_solara_viz_accepts_model_instance():
