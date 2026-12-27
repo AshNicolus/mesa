@@ -12,6 +12,7 @@ from matplotlib.colors import Colormap, to_hex, to_rgba
 
 import mesa
 from mesa.discrete_space import (
+    DiscreteSpace,
     OrthogonalMooreGrid,
     OrthogonalVonNeumannGrid,
 )
@@ -20,6 +21,7 @@ from mesa.visualization.backends.abstract_renderer import (
     get_colormap,
     get_marker,
 )
+from mesa.visualization.space_drawers import chart_of_paths
 from mesa.visualization.utils import (
     _MARKER_ZOOM,
     _POINTS_TO_PIXELS,
@@ -31,7 +33,6 @@ from mesa.visualization.utils import (
 OrthogonalGrid = OrthogonalMooreGrid | OrthogonalVonNeumannGrid
 HexGrid = mesa.discrete_space.HexGrid
 Network = mesa.discrete_space.Network
-VoronoiGrid = mesa.discrete_space.VoronoiGrid
 
 # SVG paths (a box from -1 to 1 centered on the origin) for Matplotlib markers
 # that have no named Vega shape. Vega scales a custom path to the mark size.
@@ -640,7 +641,7 @@ class AltairBackend(AbstractRenderer):
                 None if no layers were drawn. Each layer's legend is part of this
                 chart, there is no separate color bar chart.
         """
-        if not isinstance(space, OrthogonalGrid | HexGrid | VoronoiGrid | Network):
+        if not isinstance(space, DiscreteSpace):
             raise NotImplementedError(
                 f"Property Layer visualization not implemented for {type(space)}"
             )
@@ -868,28 +869,14 @@ class AltairBackend(AbstractRenderer):
         Returns:
             An Altair chart of the filled cells for the property layer.
         """
-        polygons = self._get_cell_polygons()
+        # Repeat the first vertex, so the polygon is closed for filling
+        paths = [
+            [*polygon, polygon[0]] for polygon in self.space_drawer.get_cell_polygons()
+        ]
         xmin, xmax, ymin, ymax = self.space_drawer.get_viz_limits()
-        values = data.ravel()
-
-        rows = []
-        for cell_id, (vertices, value) in enumerate(zip(polygons, values)):
-            # Repeat the first vertex so the polygon is closed for filling.
-            for order, (vertex_x, vertex_y) in enumerate([*vertices, vertices[0]]):
-                rows.append(
-                    {
-                        "cell": cell_id,
-                        "order": order,
-                        "x": float(vertex_x),
-                        "y": float(vertex_y),
-                        "value": float(value),
-                    }
-                )
-
-        df = pd.DataFrame(rows)
 
         return (
-            alt.Chart(df)
+            chart_of_paths(paths, value=data.ravel().astype(float))
             # filled=True makes the color encoding fill each closed polygon
             .mark_line(filled=True, stroke=None, fillOpacity=opacity)
             .encode(
@@ -897,7 +884,7 @@ class AltairBackend(AbstractRenderer):
                 x=alt.X("x:Q", scale=alt.Scale(domain=[xmin, xmax], zero=False)),
                 y=alt.Y("y:Q", scale=alt.Scale(domain=[ymin, ymax], zero=False)),
                 color=color,
-                detail="cell:N",
+                detail="path:N",
                 order="order:Q",
             )
             .properties(width=chart_width, height=chart_height)

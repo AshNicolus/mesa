@@ -3,11 +3,8 @@
 import sys
 from pathlib import Path
 
-import solara
-from matplotlib.figure import Figure
-
-from mesa.visualization import Slider, SolaraViz, make_plot_component
-from mesa.visualization.utils import update_counter
+from mesa.visualization import Slider, SolaraViz, SpaceRenderer, make_plot_component
+from mesa.visualization.components import AgentPortrayalStyle, PropertyLayerStyle
 
 sys.path.insert(0, str(Path(__file__).parent))
 from sir import GeoSir
@@ -20,25 +17,27 @@ COLORS = {
 }
 
 
-@solara.component
-def Map(model):
-    """Draw the neighborhoods by their number of infected people, and the people."""
-    update_counter.get()
-    fig = Figure(figsize=(8, 6), layout="constrained")
-    ax = fig.subplots()
-    model.neighborhoods.to_geodataframe().plot(
-        "infected", ax=ax, cmap="Reds", vmin=0, edgecolor="0.6", linewidth=0.4
-    )
-    # The rows of agent_positions are in the order of active_agents
-    colors = [COLORS[person.state] for person in model.city.active_agents]
-    ax.scatter(*model.city.agent_positions.T, s=8, c=colors)
-    ax.set_axis_off()
-    solara.FigureMatplotlib(fig)
+def look(person):
+    """Draw a person where they are, and not in the middle of their neighborhood."""
+    x, y = person.position
+    return AgentPortrayalStyle(x=x, y=y, color=COLORS[person.state], size=10)
 
+
+def hide_axes(ax):
+    """Leave out the coordinates."""
+    ax.set_axis_off()
+
+
+model = GeoSir()
+renderer = SpaceRenderer(model, space="neighborhoods")
+renderer.setup_structure().setup_agents(look)
+renderer.setup_property_layer(PropertyLayerStyle(colormap="Reds", vmin=0))
+renderer.post_process = hide_axes
 
 page = SolaraViz(
-    GeoSir(),
-    components=[Map, make_plot_component(COLORS)],
+    model,
+    renderer,
+    components=[make_plot_component(COLORS)],
     model_params={"n": Slider("People", 200, 10, 1000, 10)},
     name="Infection in Toronto",
 )

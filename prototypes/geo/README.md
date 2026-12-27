@@ -39,7 +39,7 @@ solara run prototypes/geo/app.py
 
 ## Known gaps
 
-- `SpaceRenderer` doesn't know `RegionSpace` and draws one space at a time. `app.py` draws its map with GeoPandas instead. There is no map with background tiles.
+- `SpaceRenderer` draws one space at a time, so the map in `app.py` doesn't show people who are outside all regions. There is no map with background tiles.
 - The `crs` check only covers spaces that are combined with `follows`, not a geometry that is passed to a query.
 - CRS labels are compared with `!=`, so two texts for the same CRS, such as `"epsg:4326"` and `"EPSG:4326"`, count as different.
 - Nothing warns if a CRS is in degrees, where distances are meaningless.

@@ -1,7 +1,7 @@
 """Mesa visualization space drawers.
 
 This module provides the core logic for drawing spaces in Mesa, supporting
-orthogonal grids, hexagonal grids, networks, continuous spaces, and Voronoi grids.
+orthogonal grids, hexagonal grids, networks, continuous spaces, Voronoi grids and regions.
 It includes implementations for both Matplotlib and Altair backends.
 """
 
@@ -249,6 +249,29 @@ def _drop_matplotlib_only_kwargs(kwargs: dict, artist_cls: type | None = None) -
             UserWarning,
             stacklevel=3,
         )
+
+
+def chart_of_paths(paths, **values) -> alt.Chart:
+    """Return an Altair chart with the points of paths, to draw or fill them.
+
+    Its columns are ``x``, ``y``, ``path`` and ``order``. Altair refuses more than 5,000
+    rows, so each path is one row, and the browser takes it apart.
+
+    Args:
+        paths: The paths, each a sequence of points
+        **values: Other columns, with one value per path
+    """
+    arrays = [np.asarray(path, dtype=float) for path in paths]
+    df = pd.DataFrame(
+        {
+            "path": range(len(arrays)),
+            "x": [array[:, 0].tolist() for array in arrays],
+            "y": [array[:, 1].tolist() for array in arrays],
+            "order": [list(range(len(array))) for array in arrays],
+            **values,
+        }
+    )
+    return alt.Chart(df).transform_flatten(["x", "y", "order"])
 
 
 class BaseSpaceDrawer:
@@ -543,6 +566,10 @@ class HexSpaceDrawer(BaseSpaceDrawer):
         self.viz_xmax = x_max + x_margin
         self.viz_ymin = y_min - y_margin
         self.viz_ymax = y_max + y_margin
+
+    def get_cell_polygons(self):
+        """Return the outline of each cell as one path, to fill it with a color."""
+        return self.hexagons
 
     def _get_hexmesh(self, size: float = 1.0) -> list[list[tuple[float, float]]]:
         """Generate hexagon vertices for the mesh. Returns list of list of vertex coordinates for each hexagon."""
@@ -1072,6 +1099,7 @@ class VoronoiSpaceDrawer(BaseSpaceDrawer):
     """Drawer for Voronoi diagram spaces."""
 
     keeps_aspect = True
+    line_style = {"colors": "k", "linestyle": "dotted", "linewidth": 1}  # noqa: RUF012
 
     def __init__(self, space: VoronoiGrid):
         """Initialize the Voronoi space drawer.
@@ -1080,7 +1108,7 @@ class VoronoiSpaceDrawer(BaseSpaceDrawer):
             space: The Voronoi grid space to draw
         """
         super().__init__(space)
-        (x_min, x_max), (y_min, y_max) = self.space.bounds
+        (x_min, x_max), (y_min, y_max) = self._get_bounds()
 
         width = x_max - x_min
         height = y_max - y_min
@@ -1093,6 +1121,18 @@ class VoronoiSpaceDrawer(BaseSpaceDrawer):
         self.viz_xmax = x_max + width / 20
         self.viz_ymin = y_min - height / 20
         self.viz_ymax = y_max + height / 20
+
+    def _get_bounds(self):
+        """Return the lower and upper bound of the cells along x and y."""
+        return self.space.bounds
+
+    def get_cell_polygons(self):
+        """Return the outline of each cell as one path, to fill it with a color."""
+        return [cell.polygon for cell in self.space.all_cells]
+
+    def _get_lines(self):
+        """Return the lines between the cells, each as a list of points."""
+        return self._get_unique_segments()
 
     def _get_unique_segments(self):
         """Extract unique edges from the polygons already clipped by VoronoiGrid."""
@@ -1132,20 +1172,17 @@ class VoronoiSpaceDrawer(BaseSpaceDrawer):
         self._apply_matplotlib_labels(ax, draw_space_kwargs)
         _drop_altair_only_kwargs(draw_space_kwargs)
 
-        final_segments = self._get_unique_segments()
+        lines = self._get_lines()
 
         ax.set_xlim(self.viz_xmin, self.viz_xmax)
         ax.set_ylim(self.viz_ymin, self.viz_ymax)
         ax.set_aspect("equal", adjustable="box")
 
-        if final_segments:
-            # Define default styles for the plot
-            style_args = {"colors": "k", "linestyle": "dotted", "linewidth": 1}
-            style_args.update(normalize_kwargs(draw_space_kwargs, LineCollection))
-
-            # Create the LineCollection with the final styles
-            lc = LineCollection(final_segments, **style_args)
-            ax.add_collection(lc)
+        if lines:
+            style_args = self.line_style | normalize_kwargs(
+                draw_space_kwargs, LineCollection
+            )
+            ax.add_collection(LineCollection(lines, **style_args))
 
         return ax
 
@@ -1171,19 +1208,9 @@ class VoronoiSpaceDrawer(BaseSpaceDrawer):
         Returns:
             An Altair Chart object representing the Voronoi diagram.
         """
-        final_segments = self._get_unique_segments()
-
-        # Prepare data
-        final_data = []
-        for i, (p1, p2) in enumerate(final_segments):
-            final_data.append({"x": p1[0], "y": p1[1], "line_id": i})
-            final_data.append({"x": p2[0], "y": p2[1], "line_id": i})
-
-        df = pd.DataFrame(final_data)
-
         xlabel, ylabel = self._pop_altair_labels(draw_chart_kwargs)
         # Define default properties for the mark
-        mark_kwargs = _pop_line_mark_kwargs(draw_chart_kwargs, color="black", alpha=1.0)
+        mark_kwargs = self._pop_mark_kwargs(draw_chart_kwargs)
 
         default_width, default_height = self.get_chart_size()
         chart_props = {
@@ -1193,7 +1220,7 @@ class VoronoiSpaceDrawer(BaseSpaceDrawer):
         chart_props.update(draw_chart_kwargs)
 
         chart = (
-            alt.Chart(df)
+            chart_of_paths(self._get_lines())
             .mark_line(**mark_kwargs)
             .encode(
                 x=alt.X(
@@ -1208,8 +1235,59 @@ class VoronoiSpaceDrawer(BaseSpaceDrawer):
                     axis=alt.Axis(grid=False),
                     title=ylabel,
                 ),
-                detail="line_id:N",
+                detail="path:N",
+                order="order:Q",
             )
             .properties(**chart_props)
         )
         return chart
+
+    def _pop_mark_kwargs(self, draw_chart_kwargs):
+        """Take the style of the lines out of the arguments of a chart."""
+        return _pop_line_mark_kwargs(draw_chart_kwargs, color="black", alpha=1.0)
+
+
+class RegionSpaceDrawer(VoronoiSpaceDrawer):
+    """Drawer for a RegionSpace, such as the districts of a city.
+
+    A region can have holes, and parts that don't touch each other, such as islands.
+    """
+
+    # Below the agents, as those can be anywhere in a region
+    line_style = {"colors": "gray", "linewidth": 0.5, "zorder": 0.9}  # noqa: RUF012
+
+    def _get_bounds(self):
+        """Return the lower and upper bound of the regions along x and y."""
+        return self.space.dimensions
+
+    def get_cell_polygons(self):
+        """Return the outline of each region as one path, to fill it with a color.
+
+        A line leads from the first part to each hole and to each other part, and goes
+        back the same way, so it doesn't fill anything. Holes go round the other way
+        than the parts, so that they stay empty.
+        """
+        import shapely  # noqa: PLC0415
+
+        polygons = []
+        for geometry in shapely.orient_polygons(self.space.geometries):
+            rings = shapely.get_rings(shapely.get_parts(geometry))
+            first, *others = map(shapely.get_coordinates, rings)
+            back = first[:1]
+            polygons.append(
+                np.concatenate([first, *(p for ring in others for p in (ring, back))])
+            )
+        return polygons
+
+    def _get_lines(self):
+        """Return the outlines of all parts and holes, each as an array of points."""
+        import shapely  # noqa: PLC0415
+
+        rings = shapely.get_rings(shapely.get_parts(self.space.geometries))
+        return [shapely.get_coordinates(ring) for ring in rings]
+
+    def _pop_mark_kwargs(self, draw_chart_kwargs):
+        """Take the style of the lines out of the arguments of a chart."""
+        draw_chart_kwargs.setdefault("linestyle", "solid")
+        draw_chart_kwargs.setdefault("linewidth", 0.5)
+        return _pop_line_mark_kwargs(draw_chart_kwargs, color="gray", alpha=1.0)

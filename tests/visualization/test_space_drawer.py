@@ -670,7 +670,7 @@ class TestVoronoiSpaceDrawer:
         chart = drawer.draw_altair()
         assert isinstance(chart, alt.Chart)
         assert chart.mark.type == "line"
-        assert "line_id" in chart.encoding.detail.shorthand
+        assert "path" in chart.encoding.detail.shorthand
         mark = chart.to_dict()["mark"]
         assert mark["color"] == to_hex("black", keep_alpha=True)
         assert mark["strokeDash"] == pytest.approx([100 / 72, 1.65 * 100 / 72])

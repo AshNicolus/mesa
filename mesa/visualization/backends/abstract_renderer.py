@@ -25,7 +25,6 @@ if TYPE_CHECKING:
 OrthogonalGrid = OrthogonalMooreGrid | OrthogonalVonNeumannGrid
 HexGrid = mesa.discrete_space.HexGrid
 Network = mesa.discrete_space.Network
-VoronoiGrid = mesa.discrete_space.VoronoiGrid
 
 # Vega's names for the shapes Matplotlib also has, so a portrayal can use either.
 _VEGA_MARKERS = {
@@ -143,12 +142,6 @@ class AbstractRenderer(ABC):
         if isinstance(space, OrthogonalGrid | HexGrid):
             return (space.width, space.height)
         return (len(space.all_cells),)
-
-    def _get_cell_polygons(self) -> list:
-        """Return the vertices of each cell, in the order of a raveled layer."""
-        if isinstance(self.space_drawer.space, HexGrid):
-            return self.space_drawer.hexagons
-        return [cell.polygon for cell in self.space_drawer.space.all_cells]
 
     def _get_agent_pos(self, agent, space):
         """Get agent position based on space type."""
