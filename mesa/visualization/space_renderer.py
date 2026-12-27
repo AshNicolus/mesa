@@ -6,6 +6,7 @@ backends, supporting various space types and visualization components.
 
 from __future__ import annotations
 
+import sys
 import warnings
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal
@@ -20,6 +21,7 @@ import pandas as pd
 
 import mesa
 from mesa.discrete_space import (
+    DiscreteSpace,
     OrthogonalMooreGrid,
     OrthogonalVonNeumannGrid,
     VoronoiGrid,
@@ -31,12 +33,19 @@ from mesa.visualization.space_drawers import (
     HexSpaceDrawer,
     NetworkSpaceDrawer,
     OrthogonalSpaceDrawer,
+    RegionSpaceDrawer,
     VoronoiSpaceDrawer,
 )
 
 OrthogonalGrid = OrthogonalMooreGrid | OrthogonalVonNeumannGrid
 HexGrid = mesa.discrete_space.HexGrid
 Network = mesa.discrete_space.Network
+
+
+def _is_region_space(space) -> bool:
+    """Return whether this is a RegionSpace, without importing shapely if it isn't."""
+    geo = sys.modules.get("mesa.experimental.geo")
+    return geo is not None and isinstance(space, geo.RegionSpace)
 
 
 class SpaceRenderer:
@@ -135,9 +144,11 @@ class SpaceRenderer:
             return VoronoiSpaceDrawer(self.space)
         elif isinstance(self.space, Network):
             return NetworkSpaceDrawer(self.space)
+        elif _is_region_space(self.space):
+            return RegionSpaceDrawer(self.space)
         raise ValueError(
             f"Unsupported space type: {type(self.space).__name__}. "
-            "Supported types are OrthogonalGrid, HexGrid, ContinuousSpace, VoronoiGrid, and Network."
+            "Supported types are OrthogonalGrid, HexGrid, ContinuousSpace, VoronoiGrid, Network, and RegionSpace."
         )
 
     def _update_space_drawer(self):
@@ -168,10 +179,7 @@ class SpaceRenderer:
         """
         mapped_arguments = arguments.copy()
 
-        if isinstance(
-            self.space,
-            OrthogonalGrid | HexGrid | VoronoiGrid | ContinuousSpace | Network,
-        ):
+        if isinstance(self.space, DiscreteSpace | ContinuousSpace):
             # Agent positions come from _get_agent_pos: cell.coordinate for orthogonal
             # grids, which are drawn in cell coordinates, and cell.position (or
             # agent.position) for the other spaces. HexGrid stores the hexagon centre
@@ -259,8 +267,8 @@ class SpaceRenderer:
     ) -> SpaceRenderer:
         """Setup property layers on the space without drawing.
 
-        A layer fills the cells of a grid or a VoronoiGrid, and colors the nodes of a
-        Network.
+        A layer fills the cells of a grid, a VoronoiGrid or a RegionSpace, and colors the
+        nodes of a Network.
 
         Args:
             property_layer_portrayal (Callable | PropertyLayerStyle): A PropertyLayerStyle,

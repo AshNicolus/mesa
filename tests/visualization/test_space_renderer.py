@@ -12,7 +12,7 @@ import solara
 from matplotlib import colormaps
 from matplotlib import pyplot as plt
 from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.collections import PathCollection
+from matplotlib.collections import LineCollection, PathCollection
 from PIL import Image
 
 import mesa
@@ -477,7 +477,7 @@ def test_hexgrid_property_layer_alignment(backend):
     else:
         chart = sr.canvas.layer[0]
         data = next(iter(chart.to_dict()["datasets"].values()))
-        max_idx = max(data, key=lambda row: row["value"])["cell"]
+        max_idx = max(data, key=lambda row: row["value"])["path"]
         assert cells[max_idx].coordinate == (3, 0)
 
 
@@ -508,12 +508,55 @@ def test_layer_fills_the_cells_of_a_voronoi_grid(backend):
         np.testing.assert_allclose(layer.get_facecolors(), colors)
     else:
         rows = next(iter(sr.canvas.layer[0].to_dict()["datasets"].values()))
-        drawn = [
-            [(row["x"], row["y"]) for row in rows if row["value"] == value][:-1]
-            for value in grid.heat
-        ]
+        drawn = [list(zip(row["x"], row["y"]))[:-1] for row in rows]
+        assert [row["value"] for row in rows] == grid.heat.tolist()
     for cell, vertices in zip(grid, drawn, strict=True):
         np.testing.assert_allclose(vertices, cell.polygon)
+
+
+@pytest.mark.parametrize("backend", ["matplotlib", "altair"])
+def test_layer_fills_regions_with_holes_and_parts(backend):
+    """A hole stays empty, and all parts of a region get the color of its value."""
+    shapely = pytest.importorskip("shapely")
+    from mesa.experimental.geo import RegionSpace  # noqa: PLC0415
+
+    ring = shapely.box(0, 0, 6, 6) - shapely.box(2, 2, 4, 4)
+    islands = shapely.union(shapely.box(7, 0, 9, 2), shapely.box(7, 4, 9, 6))
+    space = RegionSpace([ring, islands], random=random.Random(42))
+    sr = _draw_heat(space, backend)
+
+    if backend == "matplotlib":
+        canvas = FigureCanvasAgg(sr.canvas.figure)
+        canvas.draw()
+        image = np.asarray(canvas.buffer_rgba())
+        low, high = (255 * np.array(colormaps["viridis"]([0.0, 1.0]))).astype(int)
+        white = [255] * 4
+        colors = {(1, 1): low, (3, 3): white, (8, 1): high, (8, 5): high, (8, 3): white}
+        for point, color in colors.items():
+            x, y = sr.canvas.transData.transform(point).astype(int)
+            np.testing.assert_allclose(image[-y - 1, x], color, atol=1)
+        [lines] = [c for c in sr.canvas.collections if isinstance(c, LineCollection)]
+        assert len(lines.get_segments()) == 4
+    else:
+        layers, structure, _agents = sr.canvas.layer
+        rows = next(iter(layers.to_dict()["datasets"].values()))
+        assert [row["value"] for row in rows] == [0, 1]
+        for row, region in zip(rows, space, strict=True):
+            x, y = np.array(row["x"]), np.array(row["y"])
+            # A line that goes back the same way adds nothing, and a hole is subtracted
+            area = (x[:-1] * y[1:] - x[1:] * y[:-1]).sum() / 2
+            assert area == region.geometry.area
+        assert len(next(iter(structure.to_dict()["datasets"].values()))) == 4
+
+
+def test_altair_draws_a_layer_with_many_corners():
+    """Altair refuses more than 5,000 rows, so the corners of a cell are in one row."""
+    model = _grid_model(HexGrid, (40, 40))
+    model.grid.create_property_layer("heat", default_value=1.0)
+    sr = SpaceRenderer(model, backend="altair")
+    sr.setup_property_layer(PropertyLayerStyle(colormap="viridis"))
+    chart = sr.draw_property_layer()
+    chart.to_dict(context={"pre_transform": False})  # raises above the limit
 
 
 @pytest.mark.parametrize("backend", ["matplotlib", "altair"])

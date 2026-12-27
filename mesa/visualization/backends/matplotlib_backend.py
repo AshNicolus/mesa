@@ -27,6 +27,7 @@ from PIL import Image
 
 import mesa
 from mesa.discrete_space import (
+    DiscreteSpace,
     OrthogonalMooreGrid,
     OrthogonalVonNeumannGrid,
 )
@@ -39,7 +40,6 @@ from mesa.visualization.backends.abstract_renderer import (
 OrthogonalGrid = OrthogonalMooreGrid | OrthogonalVonNeumannGrid
 HexGrid = mesa.discrete_space.HexGrid
 Network = mesa.discrete_space.Network
-VoronoiGrid = mesa.discrete_space.VoronoiGrid
 
 
 CORRECTION_FACTOR_MARKER_ZOOM = 0.01
@@ -694,7 +694,7 @@ class MatplotlibBackend(AbstractRenderer):
             tuple: (matplotlib.axes.Axes, colorbar), where colorbar is None if no
             property layer is drawn or no colorbar is created.
         """
-        if not isinstance(space, OrthogonalGrid | HexGrid | VoronoiGrid | Network):
+        if not isinstance(space, DiscreteSpace):
             raise NotImplementedError(
                 f"Property Layer visualization not implemented for {type(space)}"
             )
@@ -797,7 +797,9 @@ class MatplotlibBackend(AbstractRenderer):
                 else:
                     collection = self.ax.add_collection(
                         PolyCollection(
-                            self._get_cell_polygons(), facecolors=rgba_colors, zorder=-1
+                            self.space_drawer.get_cell_polygons(),
+                            facecolors=rgba_colors,
+                            zorder=-1,
                         )
                     )
                 self._drawn_artists.add(collection)
