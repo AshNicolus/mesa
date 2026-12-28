@@ -530,6 +530,60 @@ def test_point_without_cell_rejects_the_move(model):
     assert surveyor.cell is model.ground[5, 5]
 
 
+class Visitor(Agent):
+    """An agent that can walk out of the districts."""
+
+    position = ContinuousLocation("air")
+    district = CellLocation("districts", follows=position, outside="leave")
+
+
+def test_follower_leaves_and_returns(model):
+    """With outside="leave", an agent has no cell where the grid has none."""
+    model.districts = OrthogonalMooreGrid((2, 2), cell_size=20.0, random=model.random)
+    visitor = Visitor(model)
+    visitor.position = [10.0, 10.0]
+    cell = visitor.district
+    assert cell is model.districts[0, 0]
+    visitor.position = [90.0, 90.0]
+    assert visitor.district is None
+    assert not cell.agents
+    visitor.position = [30.0, 10.0]
+    assert visitor.district is model.districts[1, 0]
+    visitor.position = [90.0, 90.0]
+    visitor.remove()
+    assert visitor.position is None
+
+
+def test_follower_returns_to_a_space_with_another_cell(model):
+    """An agent that is outside can't return to a space where it got another cell."""
+
+    class Commuter(Visitor):
+        work = CellLocation("districts")
+
+    model.districts = OrthogonalMooreGrid((2, 2), cell_size=20.0, random=model.random)
+    commuter = Commuter(model)
+    commuter.position = [90.0, 90.0]
+    commuter.work = model.districts[0, 0]
+    with pytest.raises(ValueError, match="already has work"):
+        commuter.position = [30.0, 10.0]
+    assert commuter.position.tolist() == [90.0, 90.0]
+
+
+def test_follower_that_can_leave_needs_overlap(model):
+    """If every agent would be outside, the spaces don't belong together."""
+    model.districts = OrthogonalMooreGrid((2, 2), origin=(200, 0), random=model.random)
+    with pytest.raises(ValueError, match="don't overlap"):
+        Visitor(model).position = [10.0, 10.0]
+
+
+def test_outside_is_checked():
+    """A wrong value, or a location that follows nothing, raises."""
+    with pytest.raises(ValueError, match="'raise' or 'leave'"):
+        CellLocation("a", follows=ContinuousLocation("b"), outside="ignore")
+    with pytest.raises(ValueError, match="follows another"):
+        CellLocation("a", outside="leave")
+
+
 def test_follower_of_a_cell(model):
     """A district can follow a grid cell."""
     walker = Walker(model)
