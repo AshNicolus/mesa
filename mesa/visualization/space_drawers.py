@@ -1297,7 +1297,9 @@ class RegionSpaceDrawer(VoronoiSpaceDrawer):
         """Return the outlines of all parts and holes, each as an array of points."""
         import shapely  # noqa: PLC0415
 
-        rings = shapely.get_rings(shapely.get_parts(self.space.geometries))
+        # a copy, because get_parts doesn't take a read-only array
+        parts = shapely.get_parts(self.space.geometries.copy())
+        rings = shapely.get_rings(parts)
         return [shapely.get_coordinates(ring) for ring in rings]
 
     def _pop_mark_kwargs(self, draw_chart_kwargs):

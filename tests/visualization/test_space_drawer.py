@@ -636,7 +636,7 @@ class TestVoronoiSpaceDrawer:
         ax = drawer.draw_matplotlib(Figure().add_subplot())
         assert len(ax.collections[0].get_segments()) == expected
         data = drawer.draw_altair().data
-        assert data["line_id"].nunique() == expected
+        assert data["path"].nunique() == expected
 
     @patch("matplotlib.pyplot.subplots")
     def test_draw_matplotlib(self, mock_subplots, voronoi_space):  # noqa: D102
