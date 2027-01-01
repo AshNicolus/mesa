@@ -363,9 +363,8 @@ class BaseRecorder(ABC):
         They are also discarded if an error interrupts the run before time
         moves on, and time is later announced again from the same time.
 
-        A field that holds a ContinuousValue is read at the recording time. A
-        property computed from model.time is read at the current time, also for a
-        snapshot under a later recording time.
+        While a snapshot is taken, model.time is its recording time. A property that
+        uses it, such as the progress of an action, then has the right value.
         """
         current_time = self.model.time
         new_time = signal.additional_kwargs["new_time"]
@@ -392,7 +391,13 @@ class BaseRecorder(ABC):
             for time in due:
                 if not self._has_changed(recording):
                     break
-                recording.pending.append((time, recording.state.take_snapshot(time)))
+                # Without a signal, because time doesn't really change yet
+                self.model._time = max(time, current_time)
+                try:
+                    snapshot = recording.state.take_snapshot(time)
+                finally:
+                    self.model._time = current_time
+                recording.pending.append((time, snapshot))
                 recording.events_run = self.model._events_run
 
     def _on_time_changed(self, signal) -> None:

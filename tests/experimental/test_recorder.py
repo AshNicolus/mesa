@@ -1318,6 +1318,34 @@ def test_continuous_value_as_field_needs_no_events():
     assert df[empty.unique_id].isna().all()
 
 
+def test_property_that_uses_the_time_is_read_at_the_recording_time():
+    """Also if no event runs at that time, such as the progress of an action."""
+    from mesa.experimental.actions import Action, HasActions  # noqa: PLC0415
+
+    class Farmer(HasActions, Agent):
+        pass
+
+    model = Model()
+    model._default_schedule.pause()
+    farmer = Farmer(model)
+    farmer.harvest = Action(farmer, duration=4)
+    farmer.start_action(farmer.harvest)
+    progress = Recorder(model).record(
+        model.states.track_agents(model.agents, "farmers", "harvest.progress"),
+        schedule=0.5,
+    )
+    times = []
+
+    def note_time(signal):
+        times.append(model.time)
+
+    model.observe("time", ObservableSignals.CHANGED, note_time)
+    model.run_until(2)
+
+    assert progress.to_pandas()["harvest.progress"].tolist() == [0, 0.125, 0.25, 0.375]
+    assert times == [2]  # nobody else sees the clock move
+
+
 def test_value_that_cannot_be_recorded_raises_at_collection(tmp_path):
     """A value that can't be recorded raises when collected, not when writing."""
     model = Model()

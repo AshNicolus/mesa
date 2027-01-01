@@ -299,9 +299,9 @@ energy = model.states.track_agents(model.agents, "energy", "energy")
 recorder.record(energy, schedule=0.5)
 ```
 
-Don't record `"energy.value"`, or a property that uses it. That is read at the current model time, which is the time of the last event, so it gives an old value for the recording times after that. The same holds for a property that uses `model.time`. If something changes between events, use a `ContinuousValue` for it. Calculate what follows from it afterwards.
+You can also record `"energy.value"`, a property that uses `model.time`, or the `progress` of an action. While the recorder reads the state, `model.time` is the recording time. Only a `computed_property` that uses the time still has its value from the last event.
 
-For a total, you don't need to do that. A property of the model can return it as a new `ContinuousValue`, so you can use `"total_energy"` as the field:
+A total can also stay a `ContinuousValue`. A property of the model can return a new one, so you can use `"total_energy"` as the field:
 
 ```python
 @property
