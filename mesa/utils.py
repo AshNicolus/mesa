@@ -86,6 +86,11 @@ def normalize_integer(value: Any, name: str) -> int:
     return int(value)
 
 
+# Times that are this close count as the same time. Adding durations gives rounding
+# errors, such as 0.1 + 0.2 = 0.30000000000000004, so times are never compared exactly.
+TIME_TOLERANCE = 1e-9
+
+
 def check_time(
     value: float | int, name: str = "time", *, allow_inf: bool = False
 ) -> None:

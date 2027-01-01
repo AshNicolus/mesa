@@ -23,13 +23,10 @@ from numbers import Real
 from typing import TYPE_CHECKING, Any
 
 from mesa.time.events import Schedule, check_interval, check_start
+from mesa.utils import TIME_TOLERANCE
 
 if TYPE_CHECKING:
     from mesa.model import Model
-
-# Tolerance for comparing times. To be replaced by the shared handling of floating
-# point time (#4145), as is the rounding of the times.
-TIME_TOLERANCE = 1e-9
 
 
 @dataclass(frozen=True, slots=True)

@@ -68,6 +68,7 @@ from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from mesa.time import Priority
+from mesa.utils import TIME_TOLERANCE
 
 if TYPE_CHECKING:
     from mesa.agent import Agent
@@ -494,7 +495,7 @@ class Action:
         # Schedule the completion before the hook runs: a hook that
         # interrupts, cancels or resumes this action then goes through the
         # normal methods, which cancel or replace this event.
-        if self._deadline > now:
+        if not self._is_due():
             self._event = self.model.schedule_event(
                 self._do_complete, at=self._deadline
             )
@@ -505,7 +506,7 @@ class Action:
             self.on_start()
 
         # An instant action completes here, unless the hook removed its agent.
-        if self._deadline <= now and self._state is ActionState.ACTIVE:
+        if self._is_due() and self._state is ActionState.ACTIVE:
             self._complete()
         return True
 
@@ -515,7 +516,7 @@ class Action:
         Decided on time rather than on accumulated progress, which can sit
         just below 1.0 at the deadline after a few interruptions.
         """
-        return self.model.time >= self._deadline
+        return self.model.time >= self._deadline - TIME_TOLERANCE
 
     def _cancel(self) -> None:
         """Move to CANCELED without the completion-wins check.
